@@ -1,7 +1,7 @@
 #!/bin/bash
-# Set up Olo on a Fedora machine (Fedora 44 or 45, x86_64 or aarch64;
-# Workstation, or an atomic desktop such as Silverblue or Aurora), from a
-# fresh clone:
+# Set up Olo on a Fedora or an Ubuntu machine (Fedora 44 or 45, or
+# Ubuntu 26.04 or newer; x86_64 or aarch64; on Fedora, Workstation, or
+# an atomic desktop such as Silverblue or Aurora), from a fresh clone:
 #
 #   git clone https://github.com/benmyles/olo && cd olo && tools/setup.sh
 #
@@ -29,10 +29,21 @@ todo() { echo "  • $*"; }
 fail() { echo "  ✗ $*" >&2; exit 1; }
 
 # What Olo needs, each as a check and the package that provides it: the
-# one list, tools/needs.txt (what each is for is said there; the dev
-# server's skill and a release made in a machine read it too).
-mapfile -t NEEDS < <(grep -Ev '^[[:space:]]*(#|$)' tools/needs.txt)
-[ ${#NEEDS[@]} -gt 0 ] || { echo "tools/needs.txt lists nothing" >&2; exit 1; }
+# list for the machine's own system — tools/needs.txt on Fedora, its
+# Ubuntu half tools/needs-ubuntu.txt on Ubuntu (what each is for is said
+# there; the dev server's skill and a release made in a machine read it
+# too).
+. /etc/os-release
+DISTRO=
+case " ${ID:-} ${ID_LIKE:-} " in
+    *" fedora "*) DISTRO=fedora ;;
+    *" ubuntu "*) DISTRO=ubuntu ;;
+esac
+[ -n "$DISTRO" ] || { echo "Olo is set up for Fedora and Ubuntu; this is ${PRETTY_NAME:-unknown}" >&2; exit 1; }
+NEEDS_FILE=tools/needs.txt
+[ "$DISTRO" = ubuntu ] && NEEDS_FILE=tools/needs-ubuntu.txt
+mapfile -t NEEDS < <(grep -Ev '^[[:space:]]*(#|$)' "$NEEDS_FILE")
+[ ${#NEEDS[@]} -gt 0 ] || { echo "$NEEDS_FILE lists nothing" >&2; exit 1; }
 have_it() {
     local what=${1#*:}
     case $1 in
@@ -48,19 +59,22 @@ have_it() {
 
 say "This machine"
 [ "$(id -u)" = 0 ] && fail "run this as yourself, not root (it uses sudo when it must)"
-. /etc/os-release
-case " ${ID:-} ${ID_LIKE:-} " in
-    *" fedora "*) ok "${PRETTY_NAME:-Fedora} on $(uname -m)" ;;
-    *) fail "Olo is set up for Fedora; this is ${PRETTY_NAME:-unknown}" ;;
+case $DISTRO in
+    fedora) ok "${PRETTY_NAME:-Fedora} on $(uname -m)" ;;
+    ubuntu) ok "${PRETTY_NAME:-Ubuntu} on $(uname -m)" ;;
 esac
 case $(uname -m) in
     x86_64 | aarch64) ;;
     *) fail "Olo builds for x86_64 and aarch64; this is $(uname -m)" ;;
 esac
-# (A remix numbers its releases as Fedora does.)
-release=${VERSION_ID%%.*}
-if [[ $release =~ ^[0-9]+$ ]] && [ "$release" -lt 44 ]; then
-    todo "Fedora $release is older than Olo is set up for (44 and 45): its libraries may be too old to build it"
+if [ "$DISTRO" = fedora ]; then
+    # (A remix numbers its releases as Fedora does.)
+    release=${VERSION_ID%%.*}
+    if [[ $release =~ ^[0-9]+$ ]] && [ "$release" -lt 44 ]; then
+        todo "Fedora $release is older than Olo is set up for (44 and 45): its libraries may be too old to build it"
+    fi
+elif [ "$(printf '%s\n26.04\n' "${VERSION_ID:-0}" | sort -V | head -1)" != "26.04" ]; then
+    todo "Ubuntu ${VERSION_ID:-?} is older than Olo is set up for (26.04): its libraries may be too old to build it"
 fi
 cpu=$(grep -m1 '^model name' /proc/cpuinfo 2> /dev/null | cut -d: -f2- | sed 's/^ *//' || true)
 memory=$(awk '/^MemTotal:/ { printf "%.0f", $2 / 1048576 }' /proc/meminfo)
@@ -111,7 +125,14 @@ elif [ $ATOMIC = 1 ]; then
     exit 0
 else
     echo "  installing ${#missing[@]} packages: ${missing[*]}"
-    sudo dnf install -y "${missing[@]}"
+    if [ "$DISTRO" = ubuntu ]; then
+        # (apt's lists may be stale on a machine not touched in a while;
+        # a package it cannot find is why it updates and tries once more.)
+        sudo apt-get install -y "${missing[@]}" ||
+            { sudo apt-get update -qq && sudo apt-get install -y "${missing[@]}"; }
+    else
+        sudo dnf install -y "${missing[@]}"
+    fi
     ok "installed"
 fi
 
@@ -171,8 +192,15 @@ elif [ $CHECK = 1 ]; then
     todo "needs Rust $PINNED through rustup (rust-toolchain.toml)"
 else
     if ! command -v rustup > /dev/null 2>&1; then
-        command -v rustup-init > /dev/null 2>&1 || sudo dnf install -y rustup
-        rustup-init -y --profile minimal --default-toolchain none --no-modify-path
+        if [ "$DISTRO" = ubuntu ]; then
+            # (The way the release build image takes it, on any system:
+            # rustup's own script, not a package of the system's.)
+            command -v curl > /dev/null 2>&1 || sudo apt-get install -y curl ca-certificates
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+        else
+            command -v rustup-init > /dev/null 2>&1 || sudo dnf install -y rustup
+            rustup-init -y --profile minimal --default-toolchain none --no-modify-path
+        fi
         . "$HOME/.cargo/env"
     fi
     # (No toolchain named: the one rust-toolchain.toml pins, with its

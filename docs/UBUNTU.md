@@ -13,8 +13,18 @@ it is verified.
   binaries into `~/.local/bin`, the session entry into
   `/usr/share/wayland-sessions` (GDM reads it), the udev rules into
   `/etc/udev/rules.d`.
-- Verification: [in progress — see the journal for the build's result
-  on the ported machines].
+- Verification (2026-12-10, both machines, Ubuntu 26.04.1 LTS,
+  kernel 7.0.0-48-generic):
+  - `tools/setup.sh` ran end to end on each: every check green, the
+    workspace built (2,142 crates on Inferno; 0 errors on either), 78
+    programs installed, the session entry and the udev rules in place.
+  - The session runs: a headless one (`tools/dev/tsession` with
+    `TSESSION_PROFILE=release`) starts app_server and Deskbar, and the
+    desktop draws — Deskbar with its clock and tray, the desktop's
+    icons, a wallpaper, the text — on both machines.
+  - Both were rebooted after the port (their pending updates); the
+    programs, the session entry and the rules survived, and Tempest's
+    session was started and screenshotted again after the reboot.
 
 ## What was already distro-neutral
 

@@ -1,0 +1,99 @@
+# What Olo needs on an Ubuntu computer (26.04 or newer, x86_64 or
+# aarch64) to build it, run it, develop it and run its whole suite: one
+# thing a line, its check and the apt package that gives it. The Ubuntu
+# half of tools/needs.txt's one list — tools/setup.sh installs from this
+# on Ubuntu and from needs.txt on Fedora, so the two say the same things
+# in each system's own names. The checks are the ones needs.txt names
+# (cmd:NAME, file:PATH, lib:NAME, pc:NAME, glob:PATTERN, py:MODULE,
+# font:FAMILY); where Ubuntu keeps a thing somewhere else — a multiarch
+# folder, a differently named package — the check or the package says so
+# here. Unlike Fedora's, every line names its package: apt has no
+# pkgconfig(...) capabilities for setup.sh to fall back to.
+#
+# Building: compilers, bindgen's libclang, mold (the linker:
+# .cargo/config.toml), nasm (the AV1 and H.264 decoders' SIMD assembly,
+# built into Olo), Git LFS (the voice model built in, the themes' icons
+# and the wallpapers are kept with it), and zig (the musl builds of the
+# helpers Rex and Armada carry for other hosts: crates/rex-link-carried,
+# crates/armadad-carried, crates/diskbackup-host, apps/pool).
+cmd:cc build-essential
+cmd:c++ build-essential
+cmd:clang clang
+glob:/usr/lib/llvm-*/lib/libclang.so* libclang-dev
+cmd:nasm nasm
+cmd:mold mold
+cmd:pkg-config pkg-config
+cmd:make make
+cmd:perl perl
+cmd:python3 python3
+cmd:m4 m4
+cmd:git git
+cmd:git-lfs git-lfs
+cmd:zig zig
+# What the release build image carries beside these (tools/release-image's
+# Dockerfile): cmake, and the PAM, OpenSSL, SQLite and zstd headers the
+# crates link.
+cmd:cmake cmake
+file:/usr/include/security/pam_appl.h libpam0g-dev
+file:/usr/include/openssl/ssl.h libssl-dev
+file:/usr/include/sqlite3.h libsqlite3-dev
+file:/usr/include/zstd.h libzstd-dev
+cmd:zstd zstd
+
+# The libraries Olo links (PipeWire's and SPA's headers for sound and
+# screen capture; libelf's for the scheduler Preferences offers,
+# scx_lavd: tools/build-scheduler.sh).
+pc:wayland-server libwayland-dev
+pc:xkbcommon libxkbcommon-dev
+pc:libinput libinput-dev
+pc:libudev libudev-dev
+pc:gbm libgbm-dev
+pc:egl libegl1-mesa-dev
+pc:libdrm libdrm-dev
+pc:libseat libseat-dev
+pc:pixman-1 libpixman-1-dev
+pc:libdisplay-info libdisplay-info-dev
+pc:freetype2 libfreetype-dev
+pc:harfbuzz libharfbuzz-dev
+pc:fontconfig libfontconfig1-dev
+pc:zlib zlib1g-dev
+pc:liblzma liblzma-dev
+pc:bzip2 libbz2-dev
+pc:libpipewire-0.3 libpipewire-0.3-dev
+pc:libspa-0.2 libspa-0.2-dev
+pc:libelf libelf-dev
+
+# Running: Mesa's drivers (app_server draws with EGL through GBM, the
+# apps with Vulkan; test desktops in software), what a session talks to,
+# and the fonts its look is made of. Ubuntu keeps its 64-bit libraries
+# in /usr/lib/<triplet> rather than /usr/lib64, so the DRI drivers and
+# the Vulkan loader are checked by glob there.
+glob:/usr/lib/*/dri/*.so libgl1-mesa-dri
+glob:/usr/lib/*/libvulkan.so.1* libvulkan1
+glob:/usr/share/vulkan/icd.d/*.json mesa-vulkan-drivers
+file:/usr/libexec/fprintd fprintd
+cmd:pipewire pipewire
+cmd:wireplumber wireplumber
+file:/usr/libexec/xdg-desktop-portal xdg-desktop-portal
+cmd:pkexec polkitd
+cmd:NetworkManager network-manager
+file:/usr/libexec/bluetooth/bluetoothd bluez
+font:Nimbus_Sans fonts-urw-base35
+font:Noto_Sans fonts-noto-core
+font:Noto_Sans_Mono fonts-noto-mono
+font:Noto_Sans_CJK_JP fonts-noto-cjk
+font:Noto_Sans_Symbols fonts-noto-core
+font:DejaVu_Sans fonts-dejavu-core
+font:DejaVu_Sans_Mono fonts-dejavu-core
+font:Liberation_Sans fonts-liberation
+font:Liberation_Mono fonts-liberation
+font:JetBrains_Mono fonts-jetbrains-mono
+
+# Developing and testing: Pillow for the system Python
+# (tools/dev/tsession's screenshots, tools/journal.py), bubblewrap (the
+# sandboxes Rex's tests make: crates/rex/tests/scratch), and passt (the
+# network of tools/dev/armada-vm's machines, with none of this computer's
+# loopback in it).
+py:PIL python3-pil
+cmd:bwrap bubblewrap
+cmd:passt passt

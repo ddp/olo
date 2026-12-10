@@ -1,8 +1,8 @@
 #!/bin/bash
-# Set up Olo on a Fedora machine (Fedora 44 or 45, x86_64 or aarch64;
-# Workstation, or an atomic desktop such as Silverblue or Aurora), or on
-# Arch Linux and the systems made from it (CachyOS, EndeavourOS), from a
-# fresh clone:
+# Set up Olo on a Fedora or an Ubuntu machine (Fedora 44 or 45, or
+# Ubuntu 26.04 or newer; x86_64 or aarch64; on Fedora, Workstation, or
+# an atomic desktop such as Silverblue or Aurora), or on Arch Linux and
+# the systems made from it (CachyOS, EndeavourOS), from a fresh clone:
 #
 #   git clone https://github.com/benmyles/olo && cd olo && tools/setup.sh
 #
@@ -57,9 +57,20 @@ todo() { echo "  • $*"; }
 fail() { echo "  ✗ $*" >&2; exit 1; }
 
 # What Olo needs, each as a check and the package that provides it: the
-# one list, tools/needs.txt (what each is for is said there; the dev
-# server's skill and a release made in a machine read it too).
-# Each one's section (`#@ build`, `#@ run`, `#@ dev`) beside it.
+# list for the machine's own system — tools/needs.txt on Fedora, its
+# Ubuntu half tools/needs-ubuntu.txt on Ubuntu (what each is for is said
+# there; the dev server's skill and a release made in a machine read it
+# too). Each one's section (`#@ build`, `#@ run`, `#@ dev`) beside it.
+. /etc/os-release
+DISTRO=
+case " ${ID:-} ${ID_LIKE:-} " in
+    *" fedora "*) DISTRO=fedora ;;
+    *" ubuntu "*) DISTRO=ubuntu ;;
+    *" arch "*) DISTRO=arch ;;
+esac
+[ -n "$DISTRO" ] || { echo "Olo is set up for Fedora, Ubuntu and Arch Linux; this is ${PRETTY_NAME:-unknown}" >&2; exit 1; }
+NEEDS_FILE=tools/needs.txt
+[ "$DISTRO" = ubuntu ] && NEEDS_FILE=tools/needs-ubuntu.txt
 NEEDS=()
 SECTIONS=()
 section=build
@@ -70,8 +81,8 @@ while IFS= read -r line; do
     [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
     NEEDS+=("$line")
     SECTIONS+=("$section")
-done < tools/needs.txt
-[ ${#NEEDS[@]} -gt 0 ] || { echo "tools/needs.txt lists nothing" >&2; exit 1; }
+done < "$NEEDS_FILE"
+[ ${#NEEDS[@]} -gt 0 ] || { echo "$NEEDS_FILE lists nothing" >&2; exit 1; }
 # Arch's package for each check, and its own check where Arch keeps the
 # file elsewhere (tools/needs-arch.txt).
 declare -A ARCH_PACKAGE ARCH_CHECK
@@ -80,9 +91,10 @@ while read -r check package arch_check; do
     ARCH_CHECK[$check]=${arch_check:-$check}
 done < <(grep -Ev '^[[:space:]]*(#|$)' tools/needs-arch.txt)
 # The toolbox query below also needs the host distribution's names.
-. /etc/os-release
-case " ${ID:-} ${ID_LIKE:-} " in
-    *" arch "*) FAMILY=arch ;;
+# (Ubuntu goes Fedora's way wherever Arch's differs: DISTRO tells the
+# two apart.)
+case $DISTRO in
+    arch) FAMILY=arch ;;
     *) FAMILY=fedora ;;
 esac
 have_it() {
@@ -126,10 +138,10 @@ fi
 
 say "This machine"
 [ "$(id -u)" = 0 ] && fail "run this as yourself, not root (it uses sudo when it must)"
-case " ${ID:-} ${ID_LIKE:-} " in
-    *" fedora "*) ok "${PRETTY_NAME:-Fedora} on $(uname -m)" ;;
-    *" arch "*) ok "${PRETTY_NAME:-Arch Linux} on $(uname -m)" ;;
-    *) fail "Olo is set up for Fedora and Arch Linux; this is ${PRETTY_NAME:-unknown}" ;;
+case $DISTRO in
+    fedora) ok "${PRETTY_NAME:-Fedora} on $(uname -m)" ;;
+    ubuntu) ok "${PRETTY_NAME:-Ubuntu} on $(uname -m)" ;;
+    arch) ok "${PRETTY_NAME:-Arch Linux} on $(uname -m)" ;;
 esac
 if [ $FAMILY = arch ]; then
     for need in "${NEEDS[@]}"; do
@@ -145,8 +157,12 @@ esac
 # updates continuously.)
 release=${VERSION_ID:-}
 release=${release%%.*}
-if [ $FAMILY = fedora ] && [[ $release =~ ^[0-9]+$ ]] && [ "$release" -lt 44 ]; then
-    todo "Fedora $release is older than Olo is set up for (44 and 45): its libraries may be too old to build it"
+if [ "$DISTRO" = fedora ]; then
+    if [[ $release =~ ^[0-9]+$ ]] && [ "$release" -lt 44 ]; then
+        todo "Fedora $release is older than Olo is set up for (44 and 45): its libraries may be too old to build it"
+    fi
+elif [ "$DISTRO" = ubuntu ] && [ "$(printf '%s\n26.04\n' "${VERSION_ID:-0}" | sort -V | head -1)" != "26.04" ]; then
+    todo "Ubuntu ${VERSION_ID:-?} is older than Olo is set up for (26.04): its libraries may be too old to build it"
 fi
 cpu=$(grep -m1 '^model name' /proc/cpuinfo 2> /dev/null | cut -d: -f2- | sed 's/^ *//' || true)
 memory=$(awk '/^MemTotal:/ { printf "%.0f", $2 / 1048576 }' /proc/meminfo)
@@ -168,6 +184,7 @@ TOOLBOX=""
 # (A toolbox is Fedora's: on Arch, Olo is built on the computer.)
 [ $FAMILY = arch ] && [ "$TOOLBOX_WANTED" = yes ] && fail "--toolbox builds in a Fedora toolbox, on Fedora only"
 if [ "$TOOLBOX_WANTED" = yes ] || { [ "$TOOLBOX_WANTED" = auto ] && [ $ATOMIC = 1 ] && command -v toolbox > /dev/null 2>&1; }; then
+    [ "$DISTRO" = fedora ] || fail "--toolbox builds in a Fedora toolbox; on Ubuntu Olo is built on the computer itself"
     command -v toolbox > /dev/null 2>&1 || fail "--toolbox needs toolbox (dnf install toolbox)"
     [[ $release =~ ^[0-9]+$ ]] || fail "Fedora's release isn't known here (VERSION_ID: ${VERSION_ID:-}), so neither is the toolbox's"
     TOOLBOX=${TOOLBOX_NAME:-olo-fedora-$release}
@@ -298,7 +315,14 @@ else
         ok "installed"
     else
         echo "  installing ${#missing[@]} packages: ${missing[*]}"
-        sudo dnf install -y "${missing[@]}"
+        if [ "$DISTRO" = ubuntu ]; then
+            # (apt's lists may be stale on a machine not touched in a while;
+            # a package it cannot find is why it updates and tries once more.)
+            sudo apt-get install -y "${missing[@]}" ||
+                { sudo apt-get update -qq && sudo apt-get install -y "${missing[@]}"; }
+        else
+            sudo dnf install -y "${missing[@]}"
+        fi
         ok "installed"
     fi
 fi
@@ -370,8 +394,15 @@ else
         # (Arch's rustup package is rustup itself, no rustup-init.)
         sudo pacman -S --needed --noconfirm rustup
     elif ! build_has rustup; then
-        build_has rustup-init || in_build sudo dnf install -y rustup
-        in_build rustup-init -y --profile minimal --default-toolchain none --no-modify-path
+        if [ "$DISTRO" = ubuntu ]; then
+            # (The way the release build image takes it, on any system:
+            # rustup's own script, not a package of the system's.)
+            command -v curl > /dev/null 2>&1 || sudo apt-get install -y curl ca-certificates
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+        else
+            build_has rustup-init || in_build sudo dnf install -y rustup
+            in_build rustup-init -y --profile minimal --default-toolchain none --no-modify-path
+        fi
         [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
     fi
     # (No toolchain named: the one rust-toolchain.toml pins, with its

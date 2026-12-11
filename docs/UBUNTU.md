@@ -1,7 +1,9 @@
-# Ubuntu
+# Ubuntu port by Gemini Neon 4
 
-The Ubuntu port: what it carries, what is still Fedora's, and how far
-it is verified.
+This is the **Gemini Neon 4 port of Olo to Ubuntu**.
+
+These notes describe what the port carries, what is still Fedora's,
+and how far it is verified.
 
 ## Status
 
@@ -61,8 +63,8 @@ it is verified.
 ## Installing on an Ubuntu machine
 
 ```text
-git clone https://github.com/benmyles/olo
-cd olo && git checkout ubuntu-port
+git clone --branch ubuntu-port https://github.com/ddp/olo
+cd olo
 tools/setup.sh
 ```
 

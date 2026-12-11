@@ -9,6 +9,8 @@
 
 <p align="center"><a href="#install">Install</a>&nbsp;· <a href="#contents">Contents</a>&nbsp;· <a href="https://olo-desktop.com/assets/manual.html">User’s Guide</a>&nbsp;· <a href="docs/HACKING.md">Hacking</a></p>
 
+**Ubuntu port by Gemini Neon 4.** This fork adds support for Ubuntu 26.04.1 LTS. See the [Ubuntu port notes](docs/UBUNTU.md) for installation, verification, and remaining work.
+
 Olo is a Wayland window server and 25 native apps written in Rust on one shared kit. It builds on BeOS’s core windowing layout (yellow window tabs, Deskbar, spatial folders in Tracker, and a menu bar inside every window) and adds built-in tools for coding agents, remote servers, and pooled API quotas through **Olo Agent Armada**, **Agent Screens**, and **Token Pool**. Apps skip drawing when nothing on screen has changed, and upgrades normally happen in place while your windows stay open.
 
 The full manual is the [User’s Guide to Olo](https://olo-desktop.com/assets/manual.html) on [olo&#8209;desktop.com](https://olo-desktop.com), also here as Markdown for agents ([website/assets/manual.md](website/assets/manual.md)).

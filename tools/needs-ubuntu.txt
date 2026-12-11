@@ -75,7 +75,8 @@ file:/usr/libexec/fprintd fprintd
 cmd:pipewire pipewire
 cmd:wireplumber wireplumber
 file:/usr/libexec/xdg-desktop-portal xdg-desktop-portal
-cmd:pkexec polkitd
+cmd:pkexec pkexec
+file:/usr/share/dbus-1/system-services/org.freedesktop.PackageKit.service packagekit
 cmd:NetworkManager network-manager
 file:/usr/libexec/bluetooth/bluetoothd bluez
 font:Nimbus_Sans fonts-urw-base35

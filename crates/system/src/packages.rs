@@ -1,6 +1,11 @@
-//! Doctor and the Installer use libalpm on Arch and PackageKit on
-//! Fedora. Each call waits for one transaction off the UI thread and
-//! reports progress as it goes.
+//! The system's packages. Doctor and the Installer use libalpm on Arch
+//! and PackageKit (`org.freedesktop.PackageKit` on the system bus)
+//! elsewhere: what's installed, what's available and what updates there
+//! are; installing and updating them, and installing a package file.
+//! PackageKit does the work with the system's own package manager (apt
+//! on Ubuntu, dnf on Fedora) and asks polkit. Only bootstrap runs a
+//! command. Each call waits for one transaction off the UI thread and
+//! reports progress as it goes ([`Progress`]).
 
 pub mod arch;
 
@@ -103,6 +108,7 @@ where
     bus::call::<_, ()>(conn, DEST, path.as_str(), TRANSACTION, method, body)?;
     let mut packages = Vec::new();
     let mut error = None;
+    let mut finished = false;
     for m in signals {
         let m = m?;
         let header = m.header();
@@ -129,20 +135,31 @@ where
                     }
                 }
             }
-            "Finished" | "Destroy" => break,
+            "Finished" => {
+                // A cancellation or a vanished transaction must never
+                // look like an empty, successful update check.
+                finished = matches!(m.body().deserialize::<(u32, u32)>(), Ok((1, _)));
+                break;
+            }
+            "Destroy" => break,
             _ => {}
         }
     }
     match error {
         Some(e) => Err(zbus::Error::Failure(e)),
-        None => Ok(packages),
+        None if finished => Ok(packages),
+        None => Err(zbus::Error::Failure(format!("PackageKit did not complete {method}"))),
     }
 }
 
 /// Whether a package is for this computer (its architecture, or none).
 fn native(p: &Package) -> bool {
     let arch = p.id.split(';').nth(2).unwrap_or("");
-    arch == std::env::consts::ARCH || arch == "noarch"
+    native_arch(std::env::consts::ARCH, arch)
+}
+
+fn native_arch(host: &str, arch: &str) -> bool {
+    host == arch || matches!(arch, "noarch" | "all") || matches!((host, arch), ("x86_64", "amd64") | ("aarch64", "arm64"))
 }
 
 /// Packages of which every Linux system has at least one installed:
@@ -341,6 +358,15 @@ pub fn install_file(path: &std::path::Path, progress: &mut dyn FnMut(Progress)) 
     transaction("InstallFiles", &(0u64, vec![path.to_string_lossy().into_owned()]), progress).map(|_| ())
 }
 
+/// Installed versions for an update list, including foreign architectures.
+/// Keep the full IDs so a multiarch package is paired by name AND architecture.
+pub fn installed_versions(names: Vec<String>) -> Result<Vec<Package>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    SystemClient.resolve(FILTER_INSTALLED, names)
+}
+
 /// The updates waiting.
 pub fn updates() -> Result<Vec<Package>> {
     if arch::here() {
@@ -367,6 +393,22 @@ pub fn update(ids: Vec<String>, progress: &mut dyn FnMut(Progress)) -> Result<()
 /// its package and its name on the system bus.
 pub const SERVICES: &[(&str, &str)] = &[("PackageKit", DEST), ("dnf5daemon-server", "org.rpm.dnf.v0")];
 
+const UBUNTU_SERVICES: &[(&str, &str)] = &[("packagekit", DEST)];
+
+fn ubuntu_release(release: &str) -> bool {
+    release.lines().any(|line| matches!(line.trim(), "ID=ubuntu" | "ID=\"ubuntu\"" | "ID='ubuntu'"))
+}
+
+/// Select the OS by its own release ID, never by whether a daemon happens
+/// to answer. Call before starting the UI or on a worker.
+pub fn is_ubuntu() -> bool {
+    std::fs::read_to_string("/etc/os-release").is_ok_and(|s| ubuntu_release(&s))
+}
+
+fn services(ubuntu: bool) -> &'static [(&'static str, &'static str)] {
+    if ubuntu { UBUNTU_SERVICES } else { SERVICES }
+}
+
 /// Whether `name` can be asked on the system bus: running, or started
 /// when asked (its activation file there).
 fn on_the_bus(name: &str) -> bool {
@@ -380,34 +422,53 @@ pub fn dnf_installed() -> bool {
     ["/usr/bin/dnf5", "/usr/bin/dnf"].iter().any(|p| std::path::Path::new(p).exists())
 }
 
-/// The services of [`SERVICES`] that aren't here, by package.
+/// The package services missing on this distribution, by package (none
+/// on Arch, which uses libalpm).
 pub fn missing_services() -> Vec<&'static str> {
     if arch::here() {
         return Vec::new();
     }
-    let dnf = dnf_installed();
-    SERVICES.iter().filter(|(package, _)| dnf || *package == "PackageKit").filter(|(_, name)| !on_the_bus(name)).map(|(package, _)| *package).collect()
+    missing_for(is_ubuntu())
 }
 
-/// Install the missing services with dnf and wait for their bus names.
+fn missing_for(ubuntu: bool) -> Vec<&'static str> {
+    // (Fedora without dnf can be given PackageKit only.)
+    let dnf = ubuntu || dnf_installed();
+    services(ubuntu).iter().filter(|(package, _)| dnf || *package == "PackageKit").filter(|(_, name)| !on_the_bus(name)).map(|(package, _)| *package).collect()
+}
+
+/// Install only the OS's missing service packages (root), then wait
+/// for their D-Bus names. All subsequent operations use those services.
 pub fn bootstrap(progress: &mut dyn FnMut(Progress)) -> Result<()> {
-    let missing = missing_services();
+    if arch::here() {
+        return Ok(());
+    }
+    let ubuntu = is_ubuntu();
+    let missing = missing_for(ubuntu);
     if missing.is_empty() {
         return Ok(());
     }
-    let dnf = ["/usr/bin/dnf5", "/usr/bin/dnf"]
-        .into_iter()
-        .find(|p| std::path::Path::new(p).exists())
-        .ok_or_else(|| zbus::Error::Failure("neither PackageKit nor dnf is installed: nothing here can install software".into()))?;
+    let mut command = if ubuntu {
+        let mut apt = std::process::Command::new("/usr/bin/apt-get");
+        apt.env("DEBIAN_FRONTEND", "noninteractive").args(["install", "-y", "--no-install-recommends"]);
+        apt
+    } else {
+        let dnf = ["/usr/bin/dnf5", "/usr/bin/dnf"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .ok_or_else(|| zbus::Error::Failure("neither PackageKit nor dnf is installed: nothing here can install software".into()))?;
+        let mut cmd = std::process::Command::new(dnf);
+        cmd.args(["install", "-y", "--setopt=install_weak_deps=False"]);
+        cmd
+    };
     progress(Progress::Status("Installing the software service"));
-    let mut child = std::process::Command::new(dnf)
-        .args(["install", "-y", "--setopt=install_weak_deps=False"])
+    let mut child = command
         .args(&missing)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| zbus::Error::Failure(format!("dnf couldn't start: {e}")))?;
+        .map_err(|e| zbus::Error::Failure(format!("the package manager couldn't start: {e}")))?;
     // (Its errors kept to say; what it does said as it goes.)
     let err = child.stderr.take().map(|e| std::thread::spawn(move || std::io::read_to_string(e).unwrap_or_default()));
     if let Some(out) = child.stdout.take() {
@@ -429,7 +490,7 @@ pub fn bootstrap(progress: &mut dyn FnMut(Progress)) -> Result<()> {
         let _ = bus::call::<_, ()>(conn, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ReloadConfig", &());
     }
     let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !missing_services().is_empty() {
+    while !missing_for(ubuntu).is_empty() {
         if std::time::Instant::now() >= until {
             return Err(zbus::Error::Failure(format!("{} installed, but not yet on the system bus", missing.join(" and "))));
         }
@@ -452,6 +513,17 @@ mod tests {
         let p = Package { id: "akmod-nvidia;3:580.95-1.fc45;x86_64;rpmfusion-nonfree".into(), installed: false, summary: String::new() };
         assert_eq!((p.name(), p.version()), ("akmod-nvidia", "3:580.95-1.fc45"));
         assert_eq!(status(8), Some("Downloading"));
+    }
+
+    #[test]
+    fn ubuntu_needs_packagekit_without_fedoras_daemon() {
+        for os in ["ID=ubuntu\nID_LIKE=debian", "ID=\"ubuntu\"", "ID='ubuntu'"] {
+            assert_eq!(services(ubuntu_release(os)), &[("packagekit", DEST)]);
+        }
+        assert_eq!(services(ubuntu_release("ID=fedora\nID_LIKE=ubuntu")), SERVICES);
+        assert!(native_arch("x86_64", "amd64") && native_arch("aarch64", "arm64"));
+        assert!(native_arch("x86_64", "all") && native_arch("x86_64", "noarch"));
+        assert!(!native_arch("x86_64", "i386") && !native_arch("aarch64", "amd64"));
     }
 
     struct FakePk {

@@ -173,43 +173,11 @@ fi
 # The login screen runs the session from where it was installed (no
 # TryExec: the greeter can't look inside a private home).
 BIN=$(cd "$PREFIX/bin" && pwd -P)
-# Where NVIDIA sits beside the GPU everything is drawn on (another
-# vendor's is the boot GPU), the session starts with the two variables
-# olo_kit_base::gpu::asleep_env would give its programs — the Vulkan
-# loader's nvidia drivers disabled, glvnd's EGL Mesa's alone — so every
-# program Olo starts inherits them, and NVIDIA's card is left to
-# whatever else loads its driver. (To draw with NVIDIA's instead, take
-# the env off the entry; the desktop's own logic stands down when a
-# person chose a GPU by hand, DRI_PRIME and the rest.)
-SESSION_EXEC="$BIN/olo-session"
-nvidia=0
-nvidia_boot=0
-preferred=0
-for dev in /sys/bus/pci/devices/*; do
-    class=$(cat "$dev/class" 2> /dev/null) || continue
-    case $class in 0x03*) ;; *) continue ;; esac
-    vendor=$(cat "$dev/vendor" 2> /dev/null)
-    boot=$(cat "$dev/boot_vga" 2> /dev/null)
-    if [ "$vendor" = 0x10de ]; then
-        [ "$boot" = 1 ] && nvidia_boot=1
-        nvidia=1
-    elif [ -n "$vendor" ] && [ "$boot" = 1 ]; then
-        if ls "$dev/drm" 2> /dev/null | grep -q '^renderD[0-9]'; then
-            preferred=1
-        else
-            preferred=0
-        fi
-    fi
-done
-if [ "$nvidia" = 1 ] && [ "$preferred" = 1 ] && [ "$nvidia_boot" = 0 ]; then
-    p=""
-    for cand in /etc/glvnd/egl_vendor.d/50_mesa.json /usr/share/glvnd/egl_vendor.d/50_mesa.json; do
-        [ -f "$cand" ] && p=$cand && break
-    done
-    [ -n "$p" ] && SESSION_EXEC="env VK_LOADER_DRIVERS_DISABLE=*nvidia* __EGL_VENDOR_LIBRARY_FILENAMES=$p $BIN/olo-session"
-fi
+# Generate the same entry for every GPU layout. At login app_server
+# decides whether Mesa alone is safe (gpu::mesa_egl_alone). A machine
+# can boot on AMD while its only monitor is plugged into NVIDIA.
 ENTRY=$(mktemp)
-sed -e "s|^Exec=.*|Exec=$SESSION_EXEC|" -e '/^TryExec=/d' data/session/olo.desktop > "$ENTRY"
+sed -e "s|^Exec=.*|Exec=$BIN/olo-session|" -e '/^TryExec=/d' data/session/olo.desktop > "$ENTRY"
 as_root install -D -m 644 "$ENTRY" "$SESSIONS/olo.desktop"
 rm -f "$ENTRY"
 # The entry from before the rename (the new one replaces it), and one in

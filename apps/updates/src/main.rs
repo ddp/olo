@@ -1,4 +1,5 @@
-//! OS Updates: Fedora's packages kept up to date, for people who want to
+//! OS Updates. On Ubuntu, ubuntu.rs reads the local PackageKit catalog.
+//! On Fedora, keep packages up to date for people who want to
 //! see and choose everything (Ben, 2026-11-14: "a GUI manager for fedora
 //! dnf for upgrading to the latest available fedora packages. design it
 //! for power users where you can drill into all the relevant details and
@@ -38,6 +39,7 @@ mod history;
 mod release;
 mod repos;
 mod review;
+mod ubuntu;
 mod updates;
 mod words;
 
@@ -680,7 +682,9 @@ fn list() -> std::process::ExitCode {
 fn main() -> std::process::ExitCode {
     olo_crash::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let ubuntu = olo_system::packages::is_ubuntu();
     match args.first().map(String::as_str) {
+        Some("--list") if ubuntu => return ubuntu::list(),
         Some("--list") => return list(),
         Some("--helper") => return helper::serve(),
         _ => {}
@@ -688,8 +692,17 @@ fn main() -> std::process::ExitCode {
     if instance::forward(APP_ID, &args) {
         return std::process::ExitCode::SUCCESS;
     }
-    olo_kit::run(APP_ID, |app| {
-        let window = olo_kit::open_window(WindowOptions::new("OS Updates", 1220.0, 740.0).min_size(MIN_WIDTH, MIN_HEIGHT).keep_size("main"), OsUpdates::new);
+    if ubuntu {
+        run_window(ubuntu::Ubuntu::new);
+    } else {
+        run_window(OsUpdates::new);
+    }
+    std::process::ExitCode::SUCCESS
+}
+
+fn run_window<V: View>(build: fn(&mut Cx<V>) -> V) {
+    olo_kit::run(APP_ID, move |app| {
+        let window = olo_kit::open_window(WindowOptions::new("OS Updates", 1220.0, 740.0).min_size(MIN_WIDTH, MIN_HEIGHT).keep_size("main"), build);
         instance::listen(APP_ID, olo_kit::proxy());
         olo_kit::message_handler(app, move |message, _| {
             if message.is::<Launch>() {
@@ -697,7 +710,6 @@ fn main() -> std::process::ExitCode {
             }
         });
     });
-    std::process::ExitCode::SUCCESS
 }
 
 /// How often what's waiting is looked at again while the window is open

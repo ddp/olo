@@ -2,9 +2,12 @@
 //! GPU section and Deskbar's GPU widgets): Apple's AGX
 //! (Asahi's `agx_stats`), AMD's (`gpu_busy_percent`, VRAM), Intel's xe
 //! (each GT's idle residency, its clock) and NVIDIA's (NVML, its own
-//! library, in process: busy, memory, power, temperature, clock). A GPU
-//! asleep (runtime-suspended, as a hybrid laptop's NVIDIA one is while
-//! nothing uses it) is shown asleep and never asked, which would wake it.
+//! library, in process: busy, memory, power and its limit, temperature,
+//! clock, fan, performance state, what slows it). A GPU asleep
+//! (runtime-suspended, as a hybrid laptop's NVIDIA one is while nothing
+//! uses it) is shown asleep and never asked, which would wake it; one
+//! its driver never powers down ([`kept_awake`], a desktop's card) is
+//! asked at every look.
 
 use std::path::{Path, PathBuf};
 
@@ -135,6 +138,24 @@ pub fn askable(device: &Path) -> bool {
     read(device.join("power/runtime_status")).trim() == "active" && !unloading(Path::new("/sys"))
 }
 
+/// Whether NVIDIA's driver never powers this card down while it's idle,
+/// by its own word ("Runtime D3 status" in its /proc file, read without
+/// asking the card: `gpu_tuning::runtime_d3_said`; "Disabled by default"
+/// on a desktop's card, "Not supported"): awake for as long as the
+/// computer runs, so asking it costs it no sleep, and it is asked at
+/// every look, its users too. A driver that says "Enabled", or nothing,
+/// leaves the card one that may sleep. Read once a card: the driver
+/// takes the setting as its module loads.
+pub fn kept_awake(device: &Path) -> bool {
+    static SAID: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, bool>>> = std::sync::LazyLock::new(Default::default);
+    *SAID.lock().unwrap_or_else(|e| e.into_inner()).entry(device.to_owned()).or_insert_with(|| kept_awake_in(Path::new("/proc"), device))
+}
+
+fn kept_awake_in(proc: &Path, device: &Path) -> bool {
+    let Some(pci) = device.file_name() else { return false };
+    crate::gpu_tuning::runtime_d3_said(&read(proc.join("driver/nvidia/gpus").join(pci).join("power"))).is_some_and(|said| !said.starts_with("Enabled"))
+}
+
 /// Whether a kernel module of NVIDIA's is being unloaded, under `sys`
 /// (a `/sys`; its `initstate` "going"): its driver is going away, or
 /// stuck going (Olo Doctor's `gpu_stuck`), and isn't asked anything.
@@ -166,6 +187,55 @@ pub struct NvidiaNow {
     pub watts: f64,
     pub celsius: f64,
     pub mhz: f64,
+    /// Its fans, of their full speed (%: the fastest of them); NaN for
+    /// a card with none of its own (a laptop's) or that doesn't say.
+    pub fan: f64,
+    /// The most it is let draw (watts); 0 where it doesn't say.
+    pub watts_limit: f64,
+    /// Its performance state (P0, the fastest, to P15); None where it
+    /// doesn't say.
+    pub pstate: Option<u8>,
+    /// What holds its clocks down now, if anything does.
+    pub slowed: Option<Slowed>,
+}
+
+/// Why an NVIDIA GPU runs slower than it could (its library's "throttle
+/// reasons", those that are a limit met: an idle card's low clocks and a
+/// clock the person set aren't).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slowed {
+    /// Too hot: its driver or the card itself holds the clocks down.
+    Hot,
+    /// At the power it is let draw (its limit, or the supply's brake).
+    Power,
+    /// The card halved its clocks or more for a reason it doesn't give.
+    Hardware,
+}
+
+impl Slowed {
+    /// For a caption: "slowed: too hot".
+    pub fn said(self) -> &'static str {
+        match self {
+            Slowed::Hot => "slowed: too hot",
+            Slowed::Power => "slowed: at its power limit",
+            Slowed::Hardware => "slowed by the card itself",
+        }
+    }
+
+    /// Of the library's reasons: heat first (it is the one to act on),
+    /// then power, then the card's own unexplained slowdown.
+    fn of(reasons: nvml_wrapper::bitmasks::device::ThrottleReasons) -> Option<Slowed> {
+        use nvml_wrapper::bitmasks::device::ThrottleReasons as R;
+        if reasons.intersects(R::HW_THERMAL_SLOWDOWN | R::SW_THERMAL_SLOWDOWN) {
+            Some(Slowed::Hot)
+        } else if reasons.intersects(R::SW_POWER_CAP | R::HW_POWER_BRAKE_SLOWDOWN) {
+            Some(Slowed::Power)
+        } else if reasons.contains(R::HW_SLOWDOWN) {
+            Some(Slowed::Hardware)
+        } else {
+            None
+        }
+    }
 }
 
 impl NvidiaNow {
@@ -179,6 +249,12 @@ impl NvidiaNow {
 /// use, and one asked every second never sleeps (it slept about ten
 /// seconds after the last). While it's busy it's asked every time.
 const IDLE_ASK_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+/// The same for an idle one its driver never powers down
+/// ([`kept_awake`]): there is no sleep to cost it, only the asking
+/// itself (1.9 ms on an RTX 5080, driver 580), so it's asked every two
+/// seconds however many look, and a model loaded on an idle card shows
+/// within those and not twenty seconds late.
+const IDLE_ASK_KEPT_AWAKE_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long after it was last seen asleep it's asked every time.
 const JUST_WOKEN: std::time::Duration = std::time::Duration::from_secs(8);
 
@@ -213,18 +289,22 @@ pub fn nvidia_now(device: &Path, bus: &str) -> Option<NvidiaNow> {
     if !just_woken
         && let Some((at, was)) = last.get(bus)
         && was.total() < 1.0
-        && at.elapsed() < IDLE_ASK_EVERY
+        && at.elapsed() < if kept_awake(device) { IDLE_ASK_KEPT_AWAKE_EVERY } else { IDLE_ASK_EVERY }
     {
         return Some(NvidiaNow { ..*was });
     }
     let now = ask_nvidia(bus)?;
-    NVIDIA_BUSY.lock().unwrap_or_else(|e| e.into_inner()).insert(bus.to_owned(), now.total() >= 1.0);
+    // (Its users are asked for while it's busy; and, of a card that is
+    // never powered down, whenever it's awake: an idle one holding a
+    // program's memory, a model loaded and waiting, is the one to see.)
+    NVIDIA_BUSY.lock().unwrap_or_else(|e| e.into_inner()).insert(bus.to_owned(), now.total() >= 1.0 || kept_awake(device));
     last.insert(bus.to_owned(), (Instant::now(), NvidiaNow { ..now }));
     Some(now)
 }
 
-/// Whether the NVIDIA GPU was busy when last asked ([`nvidia_now`]):
-/// only then are its users asked for (each question keeps it awake).
+/// Whether the NVIDIA GPU was busy when last asked ([`nvidia_now`]), or
+/// is one its driver never powers down: only then are its users asked
+/// for (each question keeps a card that may sleep awake).
 pub fn nvidia_busy(bus: &str) -> bool {
     NVIDIA_BUSY.lock().unwrap_or_else(|e| e.into_inner()).get(bus).copied().unwrap_or(false)
 }
@@ -244,6 +324,10 @@ fn ask_nvidia(bus: &str) -> Option<NvidiaNow> {
         watts: d.power_usage().map_or(0.0, |mw| mw as f64 / 1000.0),
         celsius: d.temperature(TemperatureSensor::Gpu).map_or(0.0, |c| c as f64),
         mhz: d.clock_info(Clock::Graphics).map_or(0.0, |c| c as f64),
+        fan: busiest(&(0..d.num_fans().unwrap_or(0)).map(|i| d.fan_speed(i).map_or(f64::NAN, |p| p as f64)).collect::<Vec<_>>()),
+        watts_limit: d.power_management_limit().map_or(0.0, |mw| mw as f64 / 1000.0),
+        pstate: d.performance_state().ok().and_then(|p| u8::try_from(p.as_c()).ok()).filter(|p| *p <= 15),
+        slowed: d.current_throttle_reasons().ok().and_then(Slowed::of),
     })
 }
 
@@ -300,7 +384,8 @@ mod tests {
         assert_eq!(busiest(&[60.0, 60.0]), 60.0);
         assert_eq!(busiest(&[f64::NAN, 12.0]), 12.0);
         assert!(busiest(&[f64::NAN]).is_nan() && busiest(&[]).is_nan());
-        let recording = NvidiaNow { busy: 2.0, encode: 38.0, decode: 0.0, memory_used: 0, memory_total: 0, watts: 0.0, celsius: 0.0, mhz: 0.0 };
+        let recording =
+            NvidiaNow { busy: 2.0, encode: 38.0, decode: 0.0, memory_used: 0, memory_total: 0, watts: 0.0, celsius: 0.0, mhz: 0.0, fan: f64::NAN, watts_limit: 0.0, pstate: None, slowed: None };
         assert_eq!(recording.total(), 38.0);
     }
 
@@ -343,6 +428,28 @@ mod tests {
         }
     }
 
+    /// Only a card its driver says it never powers down is asked at
+    /// every look: one that sleeps while idle ("Enabled"), and one whose
+    /// driver says nothing, keep the twenty seconds between questions
+    /// that let a laptop's card sleep.
+    #[test]
+    fn only_a_card_never_powered_down_is_asked_at_every_look() {
+        let proc = std::env::temp_dir().join(format!("olo-gpu-kept-awake-{}", std::process::id()));
+        let said = |pci: &str, text: Option<&str>| {
+            let dir = proc.join("driver/nvidia/gpus").join(pci);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(text) = text {
+                std::fs::write(dir.join("power"), text).unwrap();
+            }
+            super::kept_awake_in(&proc, &std::path::Path::new("/sys/devices/pci0000:00").join(pci))
+        };
+        assert!(said("0000:01:00.0", Some("Runtime D3 status:          Disabled by default\nVideo Memory:               Active\n")));
+        assert!(said("0000:02:00.0", Some("Runtime D3 status:          Not supported\n")));
+        assert!(!said("0000:03:00.0", Some("Runtime D3 status:          Enabled (fine-grained)\nVideo Memory:               Off\n")));
+        assert!(!said("0000:04:00.0", None));
+        let _ = std::fs::remove_dir_all(&proc);
+    }
+
     /// An NVIDIA GPU's engines, a line a second for `OLO_GPU_WATCH`
     /// seconds (10), while it's awake: run it beside something that
     /// encodes or decodes on the card (olo-video's ignored NVENC tests)
@@ -363,7 +470,18 @@ mod tests {
             // leaves an idle one alone for twenty seconds, which here
             // would be the whole watch.)
             match Some(()).filter(|()| !super::asleep(&g.device)).and_then(|()| super::ask_nvidia(&bus)) {
-                Some(n) => eprintln!("graphics {:3.0}%  encoder {:3.0}%  decoder {:3.0}%  as busy as {:3.0}%  ({:.0} W)", n.busy, n.encode, n.decode, n.total(), n.watts),
+                Some(n) => eprintln!(
+                    "graphics {:3.0}%  encoder {:3.0}%  decoder {:3.0}%  as busy as {:3.0}%  ({:.0} W of {:.0}, fan {:.0}%, P{}, {})",
+                    n.busy,
+                    n.encode,
+                    n.decode,
+                    n.total(),
+                    n.watts,
+                    n.watts_limit,
+                    n.fan,
+                    n.pstate.map_or("?".to_owned(), |p| p.to_string()),
+                    n.slowed.map_or("not slowed", super::Slowed::said)
+                ),
                 None => eprintln!("asleep (or its library doesn't answer)"),
             }
             std::thread::sleep(std::time::Duration::from_secs(1));

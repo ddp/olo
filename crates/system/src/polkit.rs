@@ -6,14 +6,21 @@
 //! on the system bus and registers it with polkitd for a login session (or,
 //! for tests, a single process). polkitd then calls `BeginAuthentication`;
 //! the app is handed a [`Request`] and answers it with [`Request::finish`].
-//! Proving who the user is goes through polkit's setuid helper
+//! Proving who the user is goes through polkit's helper
 //! (`polkit-agent-helper-1`, [`Helper`]): only it may tell polkitd that a
-//! cookie was authenticated, so every agent runs it and relays its PAM
-//! conversation (prompts, fingerprint messages) to the user.
+//! cookie was authenticated, so every agent talks to it and relays its PAM
+//! conversation (prompts, fingerprint messages) to the user. polkit 127
+//! and later (Ubuntu 26.04) start the helper as root from a socket,
+//! [`HELPER_SOCKET`], and ship the program without its setuid bit; before
+//! that the agent runs the setuid program itself. The conversation is the
+//! same either way.
 
 use std::{
     collections::HashMap,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
+    net::Shutdown,
+    os::unix::net::UnixStream,
+    path::Path,
     process::{Child, ChildStdin, Command, Stdio},
     sync::Arc,
 };
@@ -267,10 +274,18 @@ pub enum HelperEvent {
     Done(bool),
 }
 
-/// One run of polkit's setuid helper for a cookie and user.
-pub struct Helper {
-    child: Child,
-    stdin: ChildStdin,
+/// Where polkit 127 and later listen for agents: each connection gets a
+/// helper of its own, started as root by systemd.
+pub const HELPER_SOCKET: &str = "/run/polkit/agent-helper.socket";
+
+/// One run of polkit's helper for a cookie and user.
+pub struct Helper(Link);
+
+enum Link {
+    /// A helper systemd started for this connection.
+    Socket(UnixStream),
+    /// The setuid program, run from here.
+    Child { child: Child, stdin: ChildStdin },
 }
 
 fn helper_path() -> String {
@@ -279,7 +294,7 @@ fn helper_path() -> String {
     }
     ["/usr/lib/polkit-1/polkit-agent-helper-1", "/usr/libexec/polkit-agent-helper-1", "/usr/lib/policykit-1/polkit-agent-helper-1"]
         .into_iter()
-        .find(|p| std::path::Path::new(p).exists())
+        .find(|p| Path::new(p).exists())
         .unwrap_or("/usr/lib/polkit-1/polkit-agent-helper-1")
         .to_owned()
 }
@@ -305,49 +320,88 @@ pub fn parse_helper_line(line: &str) -> Option<HelperEvent> {
     }
 }
 
+/// Relay the helper's lines to `on` from a thread, ending with `Done`
+/// (also sent if the helper goes away without saying).
+fn relay(from: impl Read + Send + 'static, on: impl Fn(HelperEvent) + Send + 'static) -> std::io::Result<()> {
+    std::thread::Builder::new().name("polkit-helper".into()).spawn(move || {
+        let mut done = false;
+        for line in BufReader::new(from).lines() {
+            let Ok(line) = line else { break };
+            if let Some(e) = parse_helper_line(&line) {
+                done |= matches!(e, HelperEvent::Done(_));
+                on(e);
+                if done {
+                    break;
+                }
+            }
+        }
+        if !done {
+            on(HelperEvent::Done(false));
+        }
+    })?;
+    Ok(())
+}
+
 impl Helper {
     /// Start the helper for `user`; its events arrive on a thread through
     /// `on`, ending with `Done` (also sent if it dies).
     pub fn start(user: &str, cookie: &str, on: impl Fn(HelperEvent) + Send + 'static) -> std::io::Result<Helper> {
+        // polkit's socket where it listens (the program there has no
+        // setuid bit and refuses to run), unless a program is named. A
+        // socket that won't connect leaves the program to try, as
+        // polkit's own agent library does.
+        if std::env::var_os("OLO_POLKIT_HELPER").is_none()
+            && let Ok(stream) = UnixStream::connect(HELPER_SOCKET)
+        {
+            return Helper::over(stream, user, cookie, on);
+        }
         let mut child = Command::new(helper_path()).arg(user).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         let mut stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         // The cookie goes on stdin, not argv, where anyone could read it.
         writeln!(stdin, "{cookie}")?;
         stdin.flush()?;
-        std::thread::Builder::new().name("polkit-helper".into()).spawn(move || {
-            let mut done = false;
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if let Some(e) = parse_helper_line(&line) {
-                    done |= matches!(e, HelperEvent::Done(_));
-                    on(e);
-                    if done {
-                        break;
-                    }
-                }
-            }
-            if !done {
-                on(HelperEvent::Done(false));
-            }
-        })?;
-        Ok(Helper { child, stdin })
+        relay(stdout, on)?;
+        Ok(Helper(Link::Child { child, stdin }))
+    }
+
+    /// The helper at the other end of `stream`: it reads the user, then
+    /// the cookie, a line each, and takes who is asking from the socket.
+    fn over(mut stream: UnixStream, user: &str, cookie: &str, on: impl Fn(HelperEvent) + Send + 'static) -> std::io::Result<Helper> {
+        write!(stream, "{user}\n{cookie}\n")?;
+        stream.flush()?;
+        relay(stream.try_clone()?, on)?;
+        Ok(Helper(Link::Socket(stream)))
     }
 
     /// Answer the prompt.
     pub fn respond(&mut self, text: &str) -> std::io::Result<()> {
-        writeln!(self.stdin, "{text}")?;
-        self.stdin.flush()
+        match &mut self.0 {
+            Link::Socket(stream) => {
+                writeln!(stream, "{text}")?;
+                stream.flush()
+            }
+            Link::Child { stdin, .. } => {
+                writeln!(stdin, "{text}")?;
+                stdin.flush()
+            }
+        }
     }
 }
 
 impl Drop for Helper {
     fn drop(&mut self) {
-        // A finished helper has exited; otherwise stop it (cancel).
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = self.child.kill();
+        match &mut self.0 {
+            // Closing the connection ends its helper (cancel).
+            Link::Socket(stream) => _ = stream.shutdown(Shutdown::Both),
+            Link::Child { child, .. } => {
+                // A finished helper has exited; otherwise stop it (cancel).
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    let _ = child.kill();
+                }
+                let _ = child.wait();
+            }
         }
-        let _ = self.child.wait();
     }
 }
 
@@ -402,6 +456,32 @@ mod tests {
             assert_eq!(rx.recv().unwrap(), HelperEvent::Done(ok));
         }
         unsafe { std::env::remove_var("OLO_POLKIT_HELPER") };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same conversation over a socket, as polkit 127 serves it: the
+    /// user's line, then the cookie's, then the helper's prompts.
+    #[test]
+    fn socket_helper() {
+        let dir = std::env::temp_dir().join(format!("olo-polkit-socket-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent-helper.socket");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let served = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let mut to = stream;
+            let (user, cookie) = (lines.next().unwrap().unwrap(), lines.next().unwrap().unwrap());
+            writeln!(to, "PAM_PROMPT_ECHO_OFF Password: ").unwrap();
+            let pw = lines.next().unwrap().unwrap();
+            writeln!(to, "{}", if (user.as_str(), cookie.as_str(), pw.as_str()) == ("ada", "c00kie", "sesame") { "SUCCESS" } else { "FAILURE" }).unwrap();
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut h = Helper::over(UnixStream::connect(&path).unwrap(), "ada", "c00kie", move |e| tx.send(e).unwrap()).unwrap();
+        assert!(matches!(rx.recv().unwrap(), HelperEvent::Prompt { echo: false, .. }));
+        h.respond("sesame").unwrap();
+        assert_eq!(rx.recv().unwrap(), HelperEvent::Done(true));
+        served.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

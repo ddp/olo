@@ -101,3 +101,23 @@ GDM's session menu.
   iGPU beside it: NVIDIA's driver needs kernel mode setting for a
   Wayland session (`nvidia-drm.modeset=1` on the kernel command line);
   `tools/setup.sh` checks and says so when it isn't.
+
+## Olo Doctor's post-quantum SSH settings
+
+Ubuntu 26.04's OpenSSH (10.2) has `mlkem768x25519-sha256` and neither
+`mlkem1024nistp384-sha384` nor `mlkem768nistp256-sha256`, which Olo
+Doctor's SSH drop-ins (`/etc/ssh/ssh_config.d/05-olo-pqc.conf` and
+`sshd_config.d`'s) named. OpenSSH refuses a configuration that names a
+key exchange it doesn't have: with the client's in place no `ssh`, `scp`
+or `git` over SSH started ("Bad SSH2 KexAlgorithms"), and sshd refused
+the server's at the next boot (Inferno, 2026-12-11). Doctor now asks the
+installed OpenSSH what it has (`ssh -Q kex`, `cipher`, `mac`;
+`pqc::openssh_names`) and writes only that, and a drop-in already there
+that names more is a problem it offers to repair
+(`pqc:openssh-client-unsupported`, `pqc:openssh-server-unsupported`).
+
+Not done: Doctor judges by its own drop-in and Fedora's crypto policy,
+not by what `ssh -G` and `sshd -T` say is in effect, so on a computer
+whose own policy already puts ML-KEM first (Cyberspace's
+`020-cyberspace-pq.conf`, which is read before `05-olo-pqc.conf`) it
+still recommends its drop-in.

@@ -21817,7 +21817,14 @@ the folder's change time, `Owners`; each file in one read) and:
   desktop's weight ("Realtime threads and the kept core", Groups'
   weights); Activity Monitor says when a unit was lowered. Never the active window's app
   and what it started (followed from app_server's `WindowsChanged`), and
-  never Olo's own programs (by name, or beside the supervisor). One
+  never Olo's own programs (by name, or beside the supervisor). Nor a
+  terminal's busy job that computes on a GPU
+  (`olo_system::procs::computes_on_a_gpu`: it has NVIDIA's `/dev/nvidia-uvm`
+  or AMD's `/dev/kfd` open, read from its descriptors' links, no GPU
+  asked; never a render node, which every window has): a model's server
+  started in a terminal feeds the card from its threads, and one lowered
+  before it opened the card (still loading) is put back at the next look.
+  One lowered by its name stays so: the person's list says it. One
   lowered and then brought to the front (a program started from a
   terminal and busy for its first minute, whose window the person
   then turns to) is put back as it becomes the active window's, and
@@ -21963,7 +21970,9 @@ the folder's change time, `Owners`; each file in one read) and:
 - **Watchdog** (`detect.rs`), each from several signals, with a
   confidence and its evidence: stuck in a loop (busy at least `spin_cpu`
   of a core in every sixth of `spin_minutes`, waiting on almost nothing,
-  almost no I/O, its memory unchanged); leaking (anonymous memory and
+  almost no I/O, its memory unchanged; never one that computes on a GPU,
+  `computes_on_a_gpu` above, whose work on the card none of these
+  signals sees: a model's server at work read as stuck for sure); leaking (anonymous memory and
   swap, one sample a minute for three hours, rising by a least-squares
   fit at least `leak_fit` R² over `leak_minutes`, by `leak_rate_mb` a
   minute and `leak_growth_mb` in all, most of its steps up); too much

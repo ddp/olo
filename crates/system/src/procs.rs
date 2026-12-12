@@ -305,6 +305,27 @@ fn drm_memory(info: &str) -> (u64, u64) {
     (resident, shared)
 }
 
+/// The devices a program opens to compute on a GPU, as apart from
+/// drawing with one: NVIDIA's unified-memory device (CUDA opens it, and
+/// so does its video encoder) and AMD's compute device (ROCm). Never a
+/// render node, which every program with a window has open.
+const COMPUTE_DEVICES: [&str; 2] = ["/dev/nvidia-uvm", "/dev/kfd"];
+
+/// Whether `pid` has a GPU's compute device open ([`COMPUTE_DEVICES`]):
+/// its work is on the GPU then, and its processor time, its files and
+/// its memory say little of whether it gets anywhere (the supervisor's
+/// watchdog and its lowering ask). From its descriptors' links alone:
+/// no GPU is asked, and none is woken. False for one whose descriptors
+/// can't be read (another user's), and for what computes through a
+/// render node (Vulkan, Mesa's OpenCL), which isn't told from drawing.
+pub fn computes_on_a_gpu(pid: i32) -> bool {
+    holds_compute_device(Path::new(&format!("/proc/{pid}/fd")))
+}
+
+fn holds_compute_device(fds: &Path) -> bool {
+    std::fs::read_dir(fds).into_iter().flatten().flatten().any(|fd| std::fs::read_link(fd.path()).is_ok_and(|to| COMPUTE_DEVICES.iter().any(|d| to == Path::new(d))))
+}
+
 /// Who has each GPU open: each DRM client's memory and, where the driver
 /// says, engine time (`drm-engine-*`, nanoseconds; xe's `drm-cycles-*`
 /// of `drm-total-cycles-*`), by the render or card node it opened (which
@@ -601,6 +622,28 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a compute device makes a program one that computes on a
+    /// GPU: with a render node or NVIDIA's display devices counted,
+    /// every program with a window would be one, and the supervisor
+    /// would never say a window's program is stuck.
+    #[test]
+    fn a_window_isnt_computing_on_a_gpu() {
+        let dir = std::env::temp_dir().join(format!("olo-compute-fds-{}", std::process::id()));
+        let fds = |name: &str, links: &[&str]| {
+            let fds = dir.join(name);
+            std::fs::create_dir_all(&fds).unwrap();
+            for (i, to) in links.iter().enumerate() {
+                std::os::unix::fs::symlink(to, fds.join(i.to_string())).unwrap();
+            }
+            holds_compute_device(&fds)
+        };
+        assert!(!fds("window", &["/dev/null", "/dev/dri/renderD129", "/dev/dri/card1", "/dev/nvidiactl", "/dev/nvidia0", "socket:[4242]"]));
+        assert!(fds("cuda", &["/dev/null", "/dev/nvidiactl", "/dev/nvidia0", "/dev/nvidia-uvm"]));
+        assert!(fds("rocm", &["/dev/dri/renderD128", "/dev/kfd"]));
+        assert!(!holds_compute_device(&dir.join("gone")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// This test's own process is among them, a look at memory needs no
     /// look before it, and a second look at the CPU measures from the

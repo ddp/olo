@@ -121,3 +121,18 @@ not by what `ssh -G` and `sshd -T` say is in effect, so on a computer
 whose own policy already puts ML-KEM first (Cyberspace's
 `020-cyberspace-pq.conf`, which is read before `05-olo-pqc.conf`) it
 still recommends its drop-in.
+
+## Steam and other X11-only programs
+
+Olo is Wayland only, so Steam's client, an X11 program, can't open on it
+directly. It runs inside gamescope (`apt install gamescope`), which is one
+Wayland window to Olo and an X server to Steam:
+
+    gamescope -W 1920 -H 1200 -- /usr/games/steam
+
+gamescope gives each X11 window's icon to the compositor and destroys the
+icon's buffer before the icon itself. xdg-toplevel-icon calls that a
+`no_buffer` protocol error, which ended gamescope the moment Steam's main
+window opened. Olo's Smithay now logs it and carries on
+(`smithay/smithay/src/wayland/xdg_toplevel_icon.rs`); nothing reads those
+pixels after the commit.

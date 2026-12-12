@@ -30,8 +30,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use olo_armada_proto::{
-    AgentState, ArmadaEvent, AtRest, AutoModeRefused, CallerContext, CliKind, EventKind, Happening, MessageEnvelope, RefusedCall, ResponseData, WAIT_DEFAULT_SECS, WAIT_MAX_SECS, WAITED_KINDS, WaitFor,
-    Waited,
+    AgentState, ArmadaEvent, AtRest, AutoModeRefused, CallerContext, CliKind, EventKind, Happening, MessageEnvelope, RefusedCall, ResponseData, WAIT_DEFAULT_SECS, WAIT_MAX_SECS, WAITED_KINDS,
+    WaitFor, Waited,
 };
 use olo_sync::Mutex;
 
@@ -64,7 +64,6 @@ pub(crate) struct Waits {
     /// By agent id: its last turn's words as its look said them.
     words: Mutex<HashMap<String, Said>>,
 }
-
 
 /// An agent's last turn's words as its look said them: what its record keeps of them, the
 /// whole where that is cut, and where they were read from.
@@ -236,11 +235,8 @@ impl Waits {
     fn claim(&self, caller: &str, id: u64, agents: &[String], take: bool) -> Vec<String> {
         let mut reg = self.reg();
         let now = Instant::now();
-        let free: Vec<String> = agents
-            .iter()
-            .filter(|a| reg.taking.get(&(caller.to_owned(), (*a).clone())).is_none_or(|(by, at)| *by == id || now.duration_since(*at) > CLAIM_STALE))
-            .cloned()
-            .collect();
+        let free: Vec<String> =
+            agents.iter().filter(|a| reg.taking.get(&(caller.to_owned(), (*a).clone())).is_none_or(|(by, at)| *by == id || now.duration_since(*at) > CLAIM_STALE)).cloned().collect();
         if take {
             for agent in &free {
                 reg.taking.insert((caller.to_owned(), agent.clone()), (id, now));
@@ -431,16 +427,27 @@ impl ArmadaEngine {
     }
 
     /// Where a first wait of `kinds` on `agent` begins: before what stands now (its last
-    /// turn's end where it is at rest after it, its box, its end), else at the tree's last
-    /// event.
+    /// turn's end where it is at rest after it, its box, its end, or an unknown-screen
+    /// stall currently holding its messages), else at the tree's last event.
     fn first_cursor(&self, agent: &StoredAgent, kinds: &[WaitFor]) -> u64 {
         let latest = self.db.latest_seq(&agent.manifest.tree_id).unwrap_or(0);
-        let Some(standing) = WaitFor::standing(&agent.state).filter(|w| kinds.contains(w)) else { return latest };
-        let of: Vec<EventKind> = WAITED_KINDS.iter().filter(|(_, w)| *w == standing).map(|(k, _)| *k).collect();
-        let recent = self.db.agent_events_latest(&agent.agent_id, &of, 8).unwrap_or_default();
-        // (Not a turn's words told again, nor a state's change that is no news: the event
-        // that put it where it stands.)
-        recent.iter().find(|e| WaitFor::of(e.kind, &e.payload) == Some(standing) && e.payload.get("corrects").is_none()).map_or(latest, |e| e.seq - 1)
+        let mut start = latest;
+        if let Some(standing) = WaitFor::standing(&agent.state).filter(|w| kinds.contains(w)) {
+            let of: Vec<EventKind> = WAITED_KINDS.iter().filter(|(_, w)| *w == standing).map(|(k, _)| *k).collect();
+            let recent = self.db.agent_events_latest(&agent.agent_id, &of, 8).unwrap_or_default();
+            // (Not a turn's words told again, nor a state's change that is no news: the event
+            // that put it where it stands.)
+            if let Some(ev) = recent.iter().find(|e| WaitFor::of(e.kind, &e.payload) == Some(standing) && e.payload.get("corrects").is_none()) {
+                start = start.min(ev.seq - 1);
+            }
+        }
+        if kinds.contains(&WaitFor::Asking) && self.with_run(&(agent.manifest.tree_id.clone(), agent.manifest.handle.clone()), |m| m.unknown_screen_told) {
+            let recent = self.db.agent_events_latest(&agent.agent_id, &[EventKind::DaemonNotice], 8).unwrap_or_default();
+            if let Some(ev) = recent.iter().find(|e| WaitFor::of(e.kind, &e.payload) == Some(WaitFor::Asking)) {
+                start = start.min(ev.seq - 1);
+            }
+        }
+        start
     }
 
     /// Agent `agent_id`'s happenings of `kinds` after `cursor`, oldest first: a turn's end
@@ -478,7 +485,10 @@ impl ArmadaEngine {
         {
             return Err((
                 "fork_read_only".into(),
-                format!("`{}` is a read-only fork: it may look with `oa wait --peek`, which takes nothing, but not wait (`oa tree adopt {} --from-fork` hands it the tree)", me.manifest.handle, me.manifest.tree_id),
+                format!(
+                    "`{}` is a read-only fork: it may look with `oa wait --peek`, which takes nothing, but not wait (`oa tree adopt {} --from-fork` hands it the tree)",
+                    me.manifest.handle, me.manifest.tree_id
+                ),
             ));
         }
         let kinds: Vec<WaitFor> = match waits_for.iter().copied().filter(|w| *w != WaitFor::Unknown).collect::<Vec<_>>() {
@@ -691,7 +701,8 @@ impl ArmadaEngine {
             };
             // (As its event says, from where its look read them; an earlier daemon's event says
             // nothing, and only a harness whose record is never read is known to be its screen.)
-            h.words_from = ev.payload.get("words_from").and_then(|f| f.as_str()).map(str::to_owned).or_else(|| matches!(agent.manifest.cli, CliKind::Pi | CliKind::Command).then(|| FROM_SCREEN.to_owned()));
+            h.words_from =
+                ev.payload.get("words_from").and_then(|f| f.as_str()).map(str::to_owned).or_else(|| matches!(agent.manifest.cli, CliKind::Pi | CliKind::Command).then(|| FROM_SCREEN.to_owned()));
             h.words = Some(words);
         }
         h.corrects = ev.payload.get("corrects").and_then(|c| c.as_u64());
@@ -720,6 +731,9 @@ impl ArmadaEngine {
             }
             EventKind::AgentExited => h.code = ev.payload.get("code").and_then(|c| c.as_i64()).map(|c| c as i32),
             EventKind::StateChanged | EventKind::ResumeMismatch => h.became = serde_json::from_value(ev.payload.clone()).ok(),
+            EventKind::DaemonNotice if ev.payload.get("unknown_screen_hold").and_then(|v| v.as_bool()) == Some(true) => {
+                h.words = ev.payload.get("screen_tail").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_owned);
+            }
             _ => {}
         }
         h
@@ -959,7 +973,18 @@ mod tests {
         let watched = ask(
             &eng,
             &CallerContext::operator(),
-            Request::Watch { tree_id: "site".into(), since: Some(0), role_cursor: None, kinds: vec![EventKind::AgentIdle], timeout_secs: 0, limit: 100, ack_seq: None, auto_ack: false, handles: vec!["b-1".into()], full: false },
+            Request::Watch {
+                tree_id: "site".into(),
+                since: Some(0),
+                role_cursor: None,
+                kinds: vec![EventKind::AgentIdle],
+                timeout_secs: 0,
+                limit: 100,
+                ack_seq: None,
+                auto_ack: false,
+                handles: vec!["b-1".into()],
+                full: false,
+            },
         );
         let Some(ResponseData::Events { events, .. }) = watched.data else { panic!("{:?}", watched.error) };
         assert_eq!(events.iter().map(|e| e.summary.as_str()).collect::<Vec<_>>(), ["b-1 -> idle"]);
@@ -981,7 +1006,18 @@ mod tests {
             let e = eng.clone();
             std::thread::spawn(move || {
                 let asked = Instant::now();
-                let request = Request::Watch { tree_id: "site".into(), since: Some(since), role_cursor: None, kinds: Vec::new(), timeout_secs: 60, limit: 50, ack_seq: None, auto_ack: false, handles: Vec::new(), full: false };
+                let request = Request::Watch {
+                    tree_id: "site".into(),
+                    since: Some(since),
+                    role_cursor: None,
+                    kinds: Vec::new(),
+                    timeout_secs: 60,
+                    limit: 50,
+                    ack_seq: None,
+                    auto_ack: false,
+                    handles: Vec::new(),
+                    full: false,
+                };
                 match ask(&e, &CallerContext::operator(), request).data {
                     Some(ResponseData::Events { events, .. }) => (asked.elapsed(), events.into_iter().map(|e| e.kind).collect::<Vec<_>>()),
                     other => panic!("{other:?}"),
@@ -989,7 +1025,18 @@ mod tests {
             })
         };
         // A job of the tree's, ending two seconds after it starts: the watch asked as it starts.
-        let job = Request::JobRun { tree_id: "site".into(), name: "check".into(), command: vec!["/bin/sh".into(), "-c".into(), "sleep 2".into()], cwd: dir.to_string_lossy().into_owned(), lock_name: None, slot_name: None, output_path: None, retry_on_capacity: false, quiet: false, no_tty: false };
+        let job = Request::JobRun {
+            tree_id: "site".into(),
+            name: "check".into(),
+            command: vec!["/bin/sh".into(), "-c".into(), "sleep 2".into()],
+            cwd: dir.to_string_lossy().into_owned(),
+            lock_name: None,
+            slot_name: None,
+            output_path: None,
+            retry_on_capacity: false,
+            quiet: false,
+            no_tty: false,
+        };
         assert!(ask(&eng, &op, job).ok);
         until("its job started", 10, &|| !eng.db.list_events_since("site", 0, &[EventKind::JobStarted], 10).unwrap_or_default().is_empty());
         let (waited, kinds) = watch(eng.db.latest_seq("site").unwrap()).join().unwrap();

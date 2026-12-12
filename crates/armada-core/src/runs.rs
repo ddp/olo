@@ -243,13 +243,7 @@ impl ArmadaEngine {
         let file = dir.join("AGENTS.md");
         let part = dir.join(".AGENTS.md.part");
         let _ = std::fs::remove_file(&part);
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&part)
-            .map_err(|e| format!("{}: {e}", part.display()))?;
+        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&part).map_err(|e| format!("{}: {e}", part.display()))?;
         out.write_all(rules.as_bytes()).map_err(|e| format!("{}: {e}", part.display()))?;
         drop(out);
         if std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_dir()) {
@@ -376,14 +370,25 @@ impl ArmadaEngine {
         self.agent_dir(&agent.agent_id, OWN_SCREENS).ok()
     }
 
+    /// The environment variables naming agent `agent`'s screens' own folder
+    /// (`OLO_SCREENS_STATE`, and `OLO_SCREENS_STATE_FOR` when the daemon has
+    /// `XDG_STATE_HOME` and the manifest did not strip it); empty when the manifest
+    /// overrides `XDG_STATE_HOME` or names the screens' folder itself.
+    pub(crate) fn screens_state_env(&self, agent: &StoredAgent) -> Vec<(String, String)> {
+        let Some(own) = self.agent_screens_state(agent) else { return Vec::new() };
+        let mut out = vec![(SCREENS_STATE_ENV.into(), own.to_string_lossy().into_owned())];
+        if let Some(home) = std::env::var("XDG_STATE_HOME").ok().filter(|_| !agent.manifest.env_strip.iter().any(|k| k == "XDG_STATE_HOME")) {
+            out.push((SCREENS_STATE_FOR_ENV.into(), home));
+        }
+        out
+    }
+
     /// Agent `agent`'s screens' own folder in what its run or job is given, `env`, with the
     /// `XDG_STATE_HOME` it is for: the daemon's own, which it is given too, unless its
     /// manifest takes that out.
     pub(crate) fn give_screens_state(&self, agent: &StoredAgent, env: &mut std::collections::BTreeMap<String, String>) {
-        let Some(own) = self.agent_screens_state(agent) else { return };
-        env.insert(SCREENS_STATE_ENV.into(), own.to_string_lossy().into_owned());
-        if let Some(home) = std::env::var("XDG_STATE_HOME").ok().filter(|_| !agent.manifest.env_strip.iter().any(|k| k == "XDG_STATE_HOME")) {
-            env.insert(SCREENS_STATE_FOR_ENV.into(), home);
+        for (k, v) in self.screens_state_env(agent) {
+            env.insert(k, v);
         }
     }
 
@@ -428,12 +433,34 @@ impl ArmadaEngine {
         }
     }
 
+    /// Whether `ep` is a person's terminal run (keeps its screens in the account's folder).
+    pub(crate) fn is_personal_run(&self, ep: &Endpoint) -> bool {
+        self.ptys.get(&ep.tree_id, &ep.handle).is_some_and(|run| olo_armada_pty::pty::same_run(run.run, ep.spawn) && run.personal)
+    }
+
+    /// The account's own screens state folder (`$XDG_STATE_HOME/olo/screens`, or
+    /// `$HOME/.local/state/olo/screens`).
+    pub(crate) fn account_screens_state(&self) -> PathBuf {
+        std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| self.home_dir.join(".local/state")).join("olo/screens")
+    }
+
+    /// Extra `OLO_SCREENS_STATE*` variables for commands run inside `ep`'s supervisor
+    /// (`run_for`, `helper_for`), ensuring even runs handed over from an older daemon keep
+    /// their agent's own screens folder; empty for a person's terminal or a manifest that
+    /// sets its own `XDG_STATE_HOME`.
+    pub(crate) fn run_screens_env(&self, ep: &Endpoint) -> Vec<(String, String)> {
+        if self.is_personal_run(ep) {
+            return Vec::new();
+        }
+        self.db.get_agent_by_id(&ep.agent_id).ok().map_or_else(Vec::new, |agent| self.screens_state_env(&agent))
+    }
+
     /// The folder the screens of the run whose sockets are `ep` keep theirs in, as its
     /// programs find it (`olo_xdg::screens_state_dir`'s rule, over what the run was given):
     /// its agent's own ([`Self::agent_screens_state`]), else under the state folder its
     /// manifest or the daemon gives it; a person's terminal's, the account's.
     pub(crate) fn run_screens_state(&self, ep: &Endpoint) -> PathBuf {
-        let personal = self.ptys.get(&ep.tree_id, &ep.handle).is_some_and(|run| olo_armada_pty::pty::same_run(run.run, ep.spawn) && run.personal);
+        let personal = self.is_personal_run(ep);
         let agent = self.db.get_agent_by_id(&ep.agent_id).ok();
         if let Some(own) = agent.as_ref().filter(|_| !personal).and_then(|agent| self.agent_screens_state(agent)) {
             return own;
@@ -475,7 +502,8 @@ impl ArmadaEngine {
     /// just removed (`removed`, at ms since the epoch), else the last one's.
     pub(crate) fn temp_info(&self, removed: Option<(i64, crate::temp::CleanReport)>) -> olo_armada_proto::wire::TempInfo {
         let usage = self.temp.usage();
-        let removed = removed.or_else(|| self.temp.last_clean()).map(|(at_ms, r)| olo_armada_proto::wire::TempRemoved { at_ms, files: r.files, bytes: r.bytes, folders: r.folders, cut_short: r.cut_short });
+        let removed =
+            removed.or_else(|| self.temp.last_clean()).map(|(at_ms, r)| olo_armada_proto::wire::TempRemoved { at_ms, files: r.files, bytes: r.bytes, folders: r.folders, cut_short: r.cut_short });
         olo_armada_proto::wire::TempInfo {
             folder: self.temp_shown(),
             refused: self.temp.refused().map(str::to_owned),

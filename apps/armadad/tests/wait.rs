@@ -115,7 +115,8 @@ impl Daemon {
 
     /// Agent `handle`'s turn `n`, ending with `words` after `earlier` lines of its transcript.
     fn turn(&self, handle: &str, n: usize, earlier: &[String], words: &str) {
-        let entry = |text: &str, stop: &str| serde_json::json!({ "type": "assistant", "message": { "role": "assistant", "stop_reason": stop, "content": [{ "type": "text", "text": text }] } }).to_string();
+        let entry =
+            |text: &str, stop: &str| serde_json::json!({ "type": "assistant", "message": { "role": "assistant", "stop_reason": stop, "content": [{ "type": "text", "text": text }] } }).to_string();
         let mut lines: Vec<String> = earlier.iter().map(|text| entry(text, "tool_use")).collect();
         lines.push(entry(words, "end_turn"));
         let part = self.dir.join(handle).join("turn.part");
@@ -124,7 +125,7 @@ impl Daemon {
     }
 
     fn state_of(&self, handle: &str) -> String {
-        let Some(ResponseData::Agents(agents)) = self.ask(Request::AgentList { tree_id: Some("t".into()), tag: None }).and_then(|r| r.data) else { return String::new() };
+        let Some(ResponseData::Agents(agents)) = self.ask(Request::AgentList { tree_id: Some("t".into()), tag: None, include_screens: false }).and_then(|r| r.data) else { return String::new() };
         agents.into_iter().find(|a| a.handle == handle).map(|a| a.state.short_label().to_owned()).unwrap_or_default()
     }
 
@@ -210,7 +211,7 @@ fn oa_wait_gives_each_turns_end_once_with_its_words_whole() {
     let given = waited_of(&out);
     assert_eq!(said(&given), [("a".to_owned(), long.clone())]);
     assert!(!given.happenings[0].words_cut && given.happenings[0].words_from.as_deref() == Some("record"));
-    let Some(ResponseData::Agents(agents)) = daemon.ask(Request::AgentList { tree_id: Some("t".into()), tag: None }).and_then(|r| r.data) else { panic!() };
+    let Some(ResponseData::Agents(agents)) = daemon.ask(Request::AgentList { tree_id: Some("t".into()), tag: None, include_screens: false }).and_then(|r| r.data) else { panic!() };
     let kept = agents.iter().find(|x| x.handle == "a").and_then(|x| x.last_message.clone()).unwrap_or_default();
     assert_eq!(kept.chars().count(), 4096, "its record keeps more than its first 4096 characters: the test shows nothing");
     let last = daemon.oa(&["last", "t", "a"]).output().unwrap();
@@ -232,7 +233,23 @@ fn oa_wait_gives_each_turns_end_once_with_its_words_whole() {
     // An end not given yet as the daemon restarts is given after it, and none given before.
     daemon.turn("b", 1, &[], "Turn two of b.");
     until("b's second turn told", 30, &|| {
-        let Some(ResponseData::Events { events, .. }) = daemon.ask(Request::Watch { tree_id: "t".into(), since: Some(0), role_cursor: None, kinds: vec![olo_armada_proto::EventKind::AgentIdle], timeout_secs: 0, limit: 1000, ack_seq: None, auto_ack: false, handles: vec!["b".into()], full: true }).and_then(|r| r.data) else { return false };
+        let Some(ResponseData::Events { events, .. }) = daemon
+            .ask(Request::Watch {
+                tree_id: "t".into(),
+                since: Some(0),
+                role_cursor: None,
+                kinds: vec![olo_armada_proto::EventKind::AgentIdle],
+                timeout_secs: 0,
+                limit: 1000,
+                ack_seq: None,
+                auto_ack: false,
+                handles: vec!["b".into()],
+                full: true,
+            })
+            .and_then(|r| r.data)
+        else {
+            return false;
+        };
         events.iter().any(|e| e.last_message.as_deref() == Some("Turn two of b."))
     });
     daemon.restart();

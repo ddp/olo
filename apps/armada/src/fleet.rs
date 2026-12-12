@@ -896,6 +896,7 @@ impl ArmadaApp {
         }
 
         let mut placed: Vec<Placed> = Vec::new();
+        let project_root = self.shown_project().map(|t| t.root_cwd.as_str());
         let ship = |agent: &AgentView, lead: bool, at: Point<Pixels>, z: f32, room: f32| -> Placed {
             let live = agent.state.is_live();
             let under_sail = matches!(agent.state, AgentState::Working | AgentState::Starting);
@@ -908,7 +909,7 @@ impl ArmadaApp {
                 _ if live && agent.refused.is_some() => agent.refused.as_ref().map(crate::refused_line).unwrap_or_default(),
                 (Some(note), _, _) if !note.trim().is_empty() && live => note.trim().to_owned(),
                 (_, Some(doing), _) if live => doing,
-                _ => agent_subline(agent),
+                _ => agent_subline_in(agent, project_root),
             };
             let len = if lead { FLAGSHIP * z } else { z };
             Placed {
@@ -920,7 +921,7 @@ impl ArmadaApp {
                 faded: !live,
                 name: agent.handle.clone().into(),
                 under: under.into(),
-                mark: Some(state_mark(&agent.state)),
+                mark: Some(agent_state_mark(agent)),
                 labelled: true,
                 room,
                 caption_left: None,
@@ -943,8 +944,8 @@ impl ArmadaApp {
             faded: !agent.state.is_live(),
             name: agent.handle.clone().into(),
             // (A mark, a name and a line, as every other thing on the chart has.)
-            under: agent_subline(agent).into(),
-            mark: Some(state_mark(&agent.state)),
+            under: agent_subline_in(agent, project_root).into(),
+            mark: Some(agent_state_mark(agent)),
             labelled: true,
             room,
             caption_left,
@@ -1729,8 +1730,7 @@ impl ArmadaApp {
         // turn draws that ring again, alone. (Drawn after the chart in every flush that draws
         // both, so where it was put is the chart's latest.) One whose ship isn't charted draws
         // nothing, and asks nothing.
-        let turning: Vec<Spot> =
-            self.agents.iter().filter(|a| state_mark(&a.state) == StatusMark::Busy).map(|a| Spot::Agent(a.handle.clone())).chain(std::iter::once(Spot::Quay)).collect();
+        let turning: Vec<Spot> = self.agents.iter().filter(|a| agent_state_mark(a) == StatusMark::Busy).map(|a| Spot::Agent(a.handle.clone())).chain(std::iter::once(Spot::Quay)).collect();
         let mut chart = div()
             .relative()
             .flex_1()
@@ -1768,11 +1768,15 @@ impl ArmadaApp {
                 // (The long words by the page's own width: by the width it is told, folded,
                 // they came 16 points of page later than unfolded, found-6.)
                 log = log.child(
-                    StringView::new(if avail_w - self.page_insets() >= 604.0 { "Nothing has passed since this project was shown. Messages, jobs and questions show here as they happen." } else { "Nothing has passed yet." })
-                        .small(true)
-                        .dim(true)
-                        .cut(true)
-                        .height(m::LABEL_ROW),
+                    StringView::new(if avail_w - self.page_insets() >= 604.0 {
+                        "Nothing has passed since this project was shown. Messages, jobs and questions show here as they happen."
+                    } else {
+                        "Nothing has passed yet."
+                    })
+                    .small(true)
+                    .dim(true)
+                    .cut(true)
+                    .height(m::LABEL_ROW),
                 );
             }
             // (Its times' column 40 wide, or as the widest shown where wider: "12:05 PM".)

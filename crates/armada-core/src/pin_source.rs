@@ -29,9 +29,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use olo_armada_proto::pin_source::{
-    PinSource, PinSourceState, SOURCE_ALWAYS_EVERY_LEAST_SECS, SOURCE_COMMAND_MOST_BYTES, SOURCE_DEADLINE_LEAST_SECS, SOURCE_DEADLINE_MOST_SECS, SOURCE_EVERY_LEAST_SECS,
-    SOURCE_EVERY_MOST_SECS, SOURCE_GRACE_SECS, SOURCE_LINE_MOST, SOURCE_RESTING_EVERY_SECS, SOURCE_RESTS_AFTER_SECS, SOURCE_WORDS_MOST, SOURCES_A_PROJECT, SOURCES_ALWAYS_A_PROJECT,
-    SourceAsk, source_run_held_secs,
+    PinSource, PinSourceState, SOURCE_ALWAYS_EVERY_LEAST_SECS, SOURCE_COMMAND_MOST_BYTES, SOURCE_DEADLINE_LEAST_SECS, SOURCE_DEADLINE_MOST_SECS, SOURCE_EVERY_LEAST_SECS, SOURCE_EVERY_MOST_SECS,
+    SOURCE_GRACE_SECS, SOURCE_LINE_MOST, SOURCE_RESTING_EVERY_SECS, SOURCE_RESTS_AFTER_SECS, SOURCE_WORDS_MOST, SOURCES_A_PROJECT, SOURCES_ALWAYS_A_PROJECT, SourceAsk, source_run_held_secs,
 };
 use olo_armada_proto::presence::{Place, PlaceTab};
 use olo_armada_proto::{CallerContext, EventKind, PIN_MAX_BYTES, PinInfo, ResponseData, now_ms};
@@ -496,6 +495,8 @@ impl ArmadaEngine {
                         }
                         pin.data = data;
                         pin.data_updated_at = now_ms();
+                        let set_at = pin.data_updated_at;
+                        super::pin_press::items_acted(&mut pin, set_at);
                         k.changed_ms = now;
                     }
                     pushed = changed || was_failing;
@@ -576,10 +577,13 @@ impl ArmadaEngine {
                     let _writing = self.pin_writes.lock().unwrap_or_else(|e| e.into_inner());
                     let mut pin = self.db.get_pin(&tree_id, &name).map_err(dbe)?.ok_or_else(no_pin)?;
                     let Some(agent) = asking.as_ref() else {
-                        return Err(("pin_forbidden".into(), format!(
-                            "a pin's source is its owner's command, run as that agent: {} sets it, from its own session. A person pauses, resumes, runs or stops one: the pin's menu, or oa pin source {tree_id} {name} --pause|--resume|--run|--off",
-                            pin.owner
-                        )));
+                        return Err((
+                            "pin_forbidden".into(),
+                            format!(
+                                "a pin's source is its owner's command, run as that agent: {} sets it, from its own session. A person pauses, resumes, runs or stops one: the pin's menu, or oa pin source {tree_id} {name} --pause|--resume|--run|--off",
+                                pin.owner
+                            ),
+                        ));
                     };
                     if self.is_persons_terminal(&tree_id, &pin.owner) {
                         return Err(("pin_forbidden".into(), format!("pin `{name}` is a person's terminal's: a person's pin has no source")));
@@ -607,12 +611,17 @@ impl ArmadaEngine {
                     crate::jobs::start_check(&cwd, &command, path.as_deref(), "its agent's").map_err(|e| ("source_cannot_start".to_owned(), format!("the source of pin `{name}` can’t start: {e}")))?;
                     let others: Vec<PinInfo> = self.db.list_pins(&tree_id).map_err(dbe)?.into_iter().filter(|p| p.name != name && p.source.is_some()).collect();
                     if others.len() >= SOURCES_A_PROJECT {
-                        return Err(("too_many_sources".into(), format!("the pins of project `{tree_id}` have {SOURCES_A_PROJECT} sources, the most there may be: take one off first (oa pin source {tree_id} NAME --off)")));
+                        return Err((
+                            "too_many_sources".into(),
+                            format!("the pins of project `{tree_id}` have {SOURCES_A_PROJECT} sources, the most there may be: take one off first (oa pin source {tree_id} NAME --off)"),
+                        ));
                     }
                     if always && others.iter().filter(|p| p.source.as_ref().is_some_and(|s| s.always)).count() >= SOURCES_ALWAYS_A_PROJECT {
                         return Err((
                             "too_many_sources".into(),
-                            format!("the pins of project `{tree_id}` have {SOURCES_ALWAYS_A_PROJECT} sources that run always, the most there may be: this one can run while someone has its pins in front of them (no --always)"),
+                            format!(
+                                "the pins of project `{tree_id}` have {SOURCES_ALWAYS_A_PROJECT} sources that run always, the most there may be: this one can run while someone has its pins in front of them (no --always)"
+                            ),
                         ));
                     }
                     // (A pause stands through a new command: it is lifted only by whoever made
@@ -647,8 +656,16 @@ impl ArmadaEngine {
                     }
                     (pin.title, source)
                 };
-                let summary = format!("{} set the source of the pin “{title}”: {} in {}, every {} s{}", agent_said(&actor), source.command_said(), source.cwd, source.every_secs, if source.always { ", always" } else { "" });
-                let payload = serde_json::json!({ "name": name, "title": title, "command": source.command, "cwd": source.cwd, "every_secs": source.every_secs, "merge": source.merge, "always": source.always });
+                let summary = format!(
+                    "{} set the source of the pin “{title}”: {} in {}, every {} s{}",
+                    agent_said(&actor),
+                    source.command_said(),
+                    source.cwd,
+                    source.every_secs,
+                    if source.always { ", always" } else { "" }
+                );
+                let payload =
+                    serde_json::json!({ "name": name, "title": title, "command": source.command, "cwd": source.cwd, "every_secs": source.every_secs, "merge": source.merge, "always": source.always });
                 let _ = self.emit(&tree_id, actor.agent_id.as_deref(), actor.handle.as_deref(), EventKind::PinSourceSet, summary, payload, None);
                 let pins = self.db.list_pins(&tree_id).map_err(dbe)?;
                 self.pins_pushed(&tree_id, &pins);
@@ -741,10 +758,9 @@ impl ArmadaEngine {
     /// source: its owner, the project's lead or a person.
     fn may_work_source(&self, pin: &PinInfo, agent: Option<&crate::db::StoredAgent>) -> Result<(), (String, String)> {
         match agent {
-            Some(agent) if agent.manifest.handle != pin.owner && !self.is_tree_lead_or_operator(&pin.tree_id, Some(agent)) => Err((
-                "pin_forbidden".into(),
-                format!("the source of pin `{}` is {}’s: it, the project’s lead or a person pauses, resumes, runs or stops it", pin.name, pin.owner),
-            )),
+            Some(agent) if agent.manifest.handle != pin.owner && !self.is_tree_lead_or_operator(&pin.tree_id, Some(agent)) => {
+                Err(("pin_forbidden".into(), format!("the source of pin `{}` is {}’s: it, the project’s lead or a person pauses, resumes, runs or stops it", pin.name, pin.owner)))
+            }
             _ => Ok(()),
         }
     }
@@ -919,7 +935,11 @@ impl ArmadaEngine {
     pub(super) fn sources_in_prune(&self, tree: &str, handle: &str) -> Option<olo_armada_proto::PrunePart> {
         let n = self.db.list_pins(tree).unwrap_or_default().iter().filter(|p| p.source.as_ref().is_some_and(|s| s.set_by == handle)).count();
         (n > 0).then(|| olo_armada_proto::PrunePart {
-            what: if n == 1 { "1 of its pins stops updating itself: its source goes (the pin stays, as it is)".into() } else { format!("{n} of its pins stop updating themselves: their sources go (the pins stay, as they are)") },
+            what: if n == 1 {
+                "1 of its pins stops updating itself: its source goes (the pin stays, as it is)".into()
+            } else {
+                format!("{n} of its pins stop updating themselves: their sources go (the pins stay, as they are)")
+            },
             ..Default::default()
         })
     }
@@ -1130,7 +1150,9 @@ mod tests {
         std::fs::create_dir_all(work).unwrap();
         project(eng, "site");
         let cwd = work.to_string_lossy().into_owned();
-        for (handle, cli, role) in [("lead", CliKind::Claude, Some("lead")), ("b-1", CliKind::Claude, None), ("b-2", CliKind::Claude, None), ("term", CliKind::Command, Some(olo_armada_proto::TERMINAL_ROLE))] {
+        for (handle, cli, role) in
+            [("lead", CliKind::Claude, Some("lead")), ("b-1", CliKind::Claude, None), ("b-2", CliKind::Claude, None), ("term", CliKind::Command, Some(olo_armada_proto::TERMINAL_ROLE))]
+        {
             let mut m = AgentManifest::minimal("site", handle, cli, &cwd);
             m.parent_handle = (handle.starts_with("b-")).then(|| "lead".into());
             m.role = role.map(Into::into);
@@ -1151,7 +1173,22 @@ mod tests {
     /// Pin `name` of `site` made by `caller` (its owner), its data `data`.
     fn pin_made(eng: &Arc<ArmadaEngine>, caller: &CallerContext, name: &str, data: serde_json::Value) {
         let view = serde_json::json!({ "type": "column", "children": [{ "type": "stat", "label": "N", "value": "{{n}}" }] });
-        let made = ask(eng, caller, Request::PinSet { tree_id: "site".into(), name: name.into(), title: Some(format!("Pin {name}")), view: Some(view), data: Some(data), owner: None, wide: None, pictures: None, look: false, kind: None });
+        let made = ask(
+            eng,
+            caller,
+            Request::PinSet {
+                tree_id: "site".into(),
+                name: name.into(),
+                title: Some(format!("Pin {name}")),
+                view: Some(view),
+                data: Some(data),
+                owner: None,
+                wide: None,
+                pictures: None,
+                look: false,
+                kind: None,
+            },
+        );
         assert!(made.ok, "{name}: {:?}", made.error);
     }
 
@@ -1390,7 +1427,11 @@ mod tests {
         let ana = person("ana");
         // (As `oa pin set` asks it: with its look, which a person's own set doesn't draw; the
         // pins it answers say it, on the pin given.)
-        let given = ask(&eng, &ana, Request::PinSet { tree_id: "site".into(), name: "c".into(), title: None, view: None, data: None, owner: Some("b-2".into()), wide: None, pictures: None, look: true, kind: None });
+        let given = ask(
+            &eng,
+            &ana,
+            Request::PinSet { tree_id: "site".into(), name: "c".into(), title: None, view: None, data: None, owner: Some("b-2".into()), wide: None, pictures: None, look: true, kind: None },
+        );
         let Some(ResponseData::Pins(pins)) = given.data else { panic!("{:?}", given.error) };
         let said = pins.iter().find(|p| p.name == "c").and_then(|p| p.source_state.as_ref()).and_then(|s| s.taken_off.clone()).unwrap_or_default();
         assert!(said.contains("b-1's command") && said.contains("b-2 sets one"), "{said:?}");
@@ -1423,7 +1464,18 @@ mod tests {
         let sock = eng.endpoints.get("site", "b-1").unwrap().daemon_socket();
         pin_made(&eng, &b1, "asks", serde_json::json!({}));
         let line = |request| serde_json::to_string(&RpcEnvelope { id: 1, caller: CallerContext::default(), request }).unwrap();
-        let job = line(Request::JobRun { tree_id: "site".into(), name: "build".into(), command: vec!["true".into()], cwd: work.to_string_lossy().into(), lock_name: None, slot_name: None, output_path: None, retry_on_capacity: false, quiet: true, no_tty: false });
+        let job = line(Request::JobRun {
+            tree_id: "site".into(),
+            name: "build".into(),
+            command: vec!["true".into()],
+            cwd: work.to_string_lossy().into(),
+            lock_name: None,
+            slot_name: None,
+            output_path: None,
+            retry_on_capacity: false,
+            quiet: true,
+            no_tty: false,
+        });
         let slot = line(Request::SlotAcquire { name: "build".into(), holder: "me".into(), timeout_secs: 1 });
         let script = r#"import json, socket, sys
 def ask(line):

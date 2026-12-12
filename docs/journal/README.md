@@ -4,13 +4,273 @@ Olo's visual evolution, newest first. Added with `tools/journal.py`
 (images are stored with Git LFS; run `git lfs pull` after cloning).
 `tools/journal_html.py` builds the whole of it as one page to share.
 
+## 2026-12-11
+
+### Armada explains how to retry elevation
+
+*23:05* — A running agent can now receive temporary sudo after a host update. If Armada can’t verify the run, the alert tells you how to try again.
+
+![Armada explains how to retry elevation](2026-12-11/230537-armada-explains-how-to-retry-elevation.png)
+
+### Switch touch on each display
+
+*22:26* — Select a display in Preferences to switch its touch screen on or off. The second display in this test desktop has a touch screen of its own.
+
+![Switch touch on each display](2026-12-11/222629-switch-touch-on-each-display.png)
+
+### Telegram link previews fit their text
+
+*21:13* — The fourth row of a link preview could run past the card (left). It now ends with an ellipsis, and the preview measures the rows it shows (right).
+
+![Telegram link previews fit their text](2026-12-11/211327-telegram-link-previews-fit-their-text.png)
+
+### Display when the boot GPU is unknown
+
+*20:32* — Display lists both GPUs and what each drives when Linux does not identify the boot GPU. This test desktop uses a Radeon 890M and a GeForce RTX 4060.
+
+![Display when the boot GPU is unknown](2026-12-11/203229-display-when-the-boot-gpu-is-unknown.png)
+
+### Authentication dialogs wrap long PAM messages
+
+*20:21* — The polkit dialog shows the full error. Terminal and Deskbar use the same answer field, with long prompts above it and notes or errors below it.
+
+![Authentication dialogs wrap long PAM messages](2026-12-11/202154-authentication-dialogs-wrap-long-pam-messages.png)
+
+### Armada’s message bar keeps the caret on the clicked line
+
+*20:19* — Clicking before “commit” in the scrolled message bar used to put the caret several lines up. The caret and drag selection now follow the text visible under the pointer.
+
+![Armada’s message bar keeps the caret on the clicked line](2026-12-11/201936-armada-s-message-bar-keeps-the-caret-on-the-clic.png)
+
+### Launch Lead shows the folder from home
+
+*20:12* — Armada displays ~/src/website and expands it when the person launches the lead.
+
+![Launch Lead shows the folder from home](2026-12-11/201251-launch-lead-shows-the-folder-from-home.png)
+
+### Launch Lead with an absolute folder
+
+*20:12* — The previous folder format shown with Dana's made-up home.
+
+![Launch Lead with an absolute folder](2026-12-11/201251-launch-lead-with-an-absolute-folder.png)
+
+### Vault fill identifies the unavailable accessibility bus
+
+*20:05*
+
+![Vault fill identifies the unavailable accessibility bus](2026-12-11/200506-vault-fill-identifies-the-unavailable-accessibil.png)
+
+### Vault fill before the missing accessibility bus was reported
+
+*20:05*
+
+![Vault fill before the missing accessibility bus was reported](2026-12-11/200506-vault-fill-before-the-missing-accessibility-bus-.png)
+
+### Long messages in the authentication dialog
+
+*18:59* — On the left, a long PAM error runs off the dialog. On the right, the whole message wraps above the buttons. The dialog grows for long prompts and information from PAM too.
+
+![Long messages in the authentication dialog](2026-12-11/185959-long-messages-in-the-authentication-dialog.png)
+
+### When the authentication helper is unavailable
+
+*18:05* — If polkit’s helper cannot start or stops before giving a verdict, the dialog explains why it cannot take a password. A rejected password still lets you try again.
+
+![When the authentication helper is unavailable](2026-12-11/180542-when-the-authentication-helper-is-unavailable.png)
+
+### Display choices in German
+
+*16:11* — The Bildschirm window shows German automatic and manual choices for panel technology, colour stripes and text rendering.
+
+![Display choices in German](2026-12-11/161153-display-choices-in-german.png)
+
+### German labels in narrow windows
+
+*14:41* — Weather keeps the full forecast range names in a menu when there is too little room for tabs. OS Updates wraps the Fedora heading in the same tile.
+
+![German labels in narrow windows](2026-12-11/144141-german-labels-in-narrow-windows.png)
+
+### Touchpad controls for a pad outside Olo’s filter
+
+*13:57* — This test pad uses libinput’s palm rejection. The Touch tab keeps the typing controls and omits the palm model and click-pressure settings.
+
+![Touchpad controls for a pad outside Olo’s filter](2026-12-11/135738-touchpad-controls-for-a-pad-outside-olo-s-filter.png)
+
+### Power shows the governor and the display controller
+
+*13:56* — With synthetic Asahi devices, Power shows the CPU governor and lists Apple’s GPU and display controller separately. The German checkbox label fits its column.
+
+![Power shows the governor and the display controller](2026-12-11/135645-power-shows-the-governor-and-the-display-control.png)
+
+### Display lists the GPUs that draw
+
+*13:56* — The Apple GPU and a PCI card without a readable render node are both shown in this test desktop. The Apple display controller is listed in Power.
+
+![Display lists the GPUs that draw](2026-12-11/135644-display-lists-the-gpus-that-draw.png)
+
+### Regional dates in Calendar
+
+*12:34* — The event editor uses the session’s date order and Olo’s month and weekday names. The menus line up below the longest label. A guest can remove their own invitation again.
+
+![Regional dates in Calendar](2026-12-11/123429-regional-dates-in-calendar.png)
+
+### Google Chrome: start the one installed on this computer
+
+*12:31* — Where Google's package is installed and Olo has no copy of its own, the offer names it and offers Use Installed Chrome or Download Olo's Own. Olo keeps the choice, and Preferences ▸ Google Chrome changes it. Olo Passwords works in Olo's own copy. When you switch, Olo clears only password-saving defaults it can still identify as its own. In the installed Chrome, Google Password Manager settings control password saving.
+
+![Google Chrome: start the one installed on this computer](2026-12-11/123138-google-chrome-start-the-one-installed-on-this-co.png)
+
+### Pointer: a cursor theme instead of Olo's own
+
+*12:11* — Preferences ▸ Appearance ▸ Pointer lists Olo and the installed cursor themes. The compositor's cursors update when the theme loads. Restart apps that draw their own cursors. At 2× and enlarged, the crops show arrows and resize cursors from Olo, Adwaita and Breeze Light.
+
+![Pointer: a cursor theme instead of Olo's own](2026-12-11/121102-pointer-a-cursor-theme-instead-of-olo-s-own.png)
+
+### Touchpad: an M1 MacBook's trackpad gets the touch filter and a palm model of its own
+
+*11:54* — The touch filter now covers the M1's Apple SPI Trackpad, which Preferences offered it on while the pad was left alone. On a recording of hands on a MacBook Pro 14" (M1 Pro) Olo's MacBook model, made on M2 pads, caught 12 of 33 palms (resting palms there are mostly the size of a fingertip); the M1's own model, trained on that recording, catches all 33 and takes none of the 69 fingers. The Touch tab names the model in use.
+
+![Touchpad: an M1 MacBook's trackpad gets the touch filter and a palm model of its own](2026-12-11/115436-touchpad-an-m1-macbook-s-trackpad-gets-the-touch.png)
+
+### Calendar asks which meetings to reply to
+
+*11:30* — Save opens the choice for a repeating invitation. Only This One replies to the selected meeting.
+
+![Calendar asks which meetings to reply to](2026-12-11/113051-calendar-asks-which-meetings-to-reply-to.png)
+
+### Calendar replied before Save
+
+*11:30* — Choosing No sent the reply immediately, so Cancel could no longer discard it.
+
+![Calendar replied before Save](2026-12-11/113051-calendar-reply-before-save-was-required.png)
+
+### Move and resize with Left Alt or Super
+
+*11:22* — Choose a key in Preferences ▸ Windows. Hold it and drag inside a window with an Olo frame. Drag with the left button to move the window or with the right button to resize it.
+
+![Move and resize with Left Alt or Super](2026-12-11/112206-move-and-resize-with-left-alt-or-super.png)
+
+### Power ▸ Current hardware state on an Apple silicon Mac
+
+*10:18* — On a MacBook Pro 14" (M1 Pro) the CPU row shows the governor, as there is no energy preference to show (Low Latency is now the performance governor there, Adaptive Performance schedutil), and the GPU and the display controller are told apart: Apple, Display. Both were "GPU" before.
+
+![Power ▸ Current hardware state on an Apple silicon Mac](2026-12-11/101843-power-current-hardware-state-on-an-apple-silicon.png)
+
+### Keyboard ▸ Keyboards: a MacBook's own keyboard
+
+*10:16* — A MacBook's built-in keyboard (here an M1 Pro's, "Apple SPI Keyboard") has the Magic Keyboards' top row: it now has its own box, first, with its F-keys setting; the Globe key's setting, one for every Apple keyboard, is shown once.
+
+![Keyboard ▸ Keyboards: a MacBook's own keyboard](2026-12-11/101612-keyboard-keyboards-a-macbook-s-own-keyboard.png)
+
+### Codex picker dismissals in Activity
+
+*09:03* — Activity shows how many times Armada dismissed the selected agent’s faster-model picker. In this fixture, sketches has two dismissals.
+
+![Codex picker dismissals in Activity](2026-12-11/090339-codex-picker-dismissals-in-activity.png)
+
+### Agent Screens clear history and pictures
+
+*08:34* — Clear History removes automatic screenshots and recordings. Delete erases the history first, then moves the rest of the screen folder to Trash.
+
+![Agent Screens clear history and pictures](2026-12-11/083424-agent-screens-clear-history-and-pictures.png)
+
+### A Chrome window on an Agent Screen
+
+*07:09*
+
+![A Chrome window on an Agent Screen](2026-12-11/070927-a-chrome-window-on-an-agent-screen.png)
+
+### Check the field and window before filling from the Vault
+
+*06:45* — Armada shows the focused field and its full window title before it enables Type It. The narrow sheet sits beside the Agent Screen.
+
+![Check the field and window before filling from the Vault](2026-12-11/064549-check-the-field-and-window-before-filling-from-t.png)
+
+### Check the window before filling a Vault field
+
+*05:50* — Focus the field on the Agent Screen and choose Check Focused Field. Armada shows the field and window before enabling Type It. The fill stops if the keyboard moves to another window.
+
+![Check the window before filling a Vault field](2026-12-11/055020-check-the-window-before-filling-a-vault-field.png)
+
+### Copy an agent or terminal reference in Armada
+
+*04:55* — Right-click an agent or terminal in the project tree and choose Copy Reference. The copied line includes the project, handle and agent ID. Edit ▸ Copy also works while the project tree has the keyboard.
+
+![Copy an agent or terminal reference in Armada](2026-12-11/045522-copy-an-agent-or-terminal-reference-in-armada.png)
+
+### Olo Agent Armada shows screens in the project tree
+
+*03:43* — Screens appear under the agent or terminal that started them. Choosing a screen opens it in Agent Screens. Show reveals stopped screens in the same tree.
+
+![Olo Agent Armada shows screens in the project tree](2026-12-11/034358-olo-agent-armada-shows-screens-in-the-project-tr.png)
+
+### Armada: temporary sudo for one run
+
+*02:07* — The Actions menu offers five elevation lengths. An elevated run shows its deadline, a sidebar key and End Now.
+
+![Armada: temporary sudo for one run](2026-12-11/020711-armada-temporary-sudo-for-one-run.png)
+
+### Olo Agent Armada uploads files and folders
+
+*02:05* — Drop files and folders on the host’s File Manager, paste files copied in Tracker, or choose Files ▸ Upload…. Armada shows files sent and bytes left. It asks what to do with names already taken before it sends file data.
+
+![Olo Agent Armada uploads files and folders](2026-12-11/020537-olo-agent-armada-uploads-files-and-folders.png)
+
+### Armada: live terminals show a green dot and running status
+
+*00:17* — Personal terminals now show a green dot while live in the sidebar, header, and Fleet, while active agents keep the turning ring. The sub-line reads running in the project's root folder (term-1) and running in docs when opened in a subfolder (term-docs). Requests 146 and 147.
+
+![Armada: live terminals show a green dot and running status](2026-12-11/001724-armada-live-terminals-show-a-green-dot-and-runni.png)
+
 ## 2026-12-10
+
+### Olo Agent Armada: project sidebar filter, tree folding, and stopped-row hiding
+
+*23:40* — The project sidebar adds a compact filter field and Filter menu above the tree, hides stopped agents by default with a hidden-count strip below the list, and lets parents fold with disclosure latches while hoisting warning and error marks from hidden descendants. Agent Screens uses the same filter control and hides stopped screens by default.
+
+![Olo Agent Armada: project sidebar filter, tree folding, and stopped-row hiding](2026-12-10/234029-olo-agent-armada-project-sidebar-filter-tree-fol.png)
+
+### Armada: Activity tab split pane with item previews
+
+*23:33* — The Activity tab now shares Status's resizable split pane and divider, with its own saved height and collapsed state and automatic give-way in short windows. Selecting an item previews it whole by kind: pictures fit 1:1 to the room left by their full note, code and text files show the note in the body face above a scrollable reader, non-text files show a single sunken card, pins draw live as in Agent Pins, jobs show their ended status and ANSI-stripped tail with Show in Jobs, and questions, approvals, decisions, and person actions show their full words and localized responses (request 98).
+
+![Armada: Activity tab split pane with item previews](2026-12-10/233332-armada-activity-tab-split-pane-with-item-preview.png)
+
+### Armada: host pieces follow the daemon release
+
+*23:30* — Main-window Update bar under the menu bar listing host pieces behind the daemon release (Agent Screens and Token Pool, from and to) with an Update button that opens Set Up Again. On short tiles the bar moves into the menu bar's right side; when every piece matches the app release it hides unless the Olo session reports a newer desktop release.
+
+![Armada: host pieces follow the daemon release](2026-12-10/233048-armada-host-pieces-follow-the-daemon-release.png)
+
+### Deskbar in any corner, or as a row along the top or bottom edge
+
+*21:50* — Preferences ▸ Deskbar ▸ Place moves Deskbar to any corner (Top Right, Top Left, Bottom Right, Bottom Left) or into a full-width row along the top or bottom edge. In a corner, windows stop beside the column and bottom corners stack upward; along an edge, the row reserves that edge and lays out the tile, active workspace applications, tray well, and clock in one strip. Folding stays at the top right, where the folded button covers no window. Desktop icons, Trash, notification banners, and the window drag guide follow Deskbar's place. 2×, light.
+
+![Deskbar in any corner, or as a row along the top or bottom edge](2026-12-10/215052-deskbar-in-any-corner-or-as-a-row-along-the-top-.png)
+
+### About Olo: release summaries, Deskbar opens Software Update, and fork monitoring
+
+*19:57* — Clicking Deskbar's upgrade icon opens About Olo with Software Update in view and starts no install. Software Update shows the 1 to 3 sentence release summary under the available release, shows the chosen release's summary under Release when different, and includes the summary in Install and Go Back alerts. A new Get releases from a fork check box lets users monitor a GitHub fork and switch back to official releases at any time. Requests 106, 107 and 108.
+
+![About Olo: release summaries, Deskbar opens Software Update, and fork monitoring](2026-12-10/195750-about-olo-release-summaries-deskbar-opens-softwa.png)
+
+### Armada: message bar history
+
+*19:45* — Earlier and later arrow buttons step through messages this person sent from each bar (Agent, Status, and Agent Pins), with Option+Up/Down and Edit menu commands, restoring any unsent draft at the newest end and noting when a recalled message had files attached.
+
+![Armada: message bar history](2026-12-10/194527-armada-message-bar-history.png)
 
 ### Dragging a window shows a bottom-right key guide instead of screen hotspots
 
 *19:11* — Dragging a window by its tab keeps the window at its own size under the pointer and drops it where let go. A small panel in the bottom right of the display's tiling area shows the nine placement keys (Q W E, A S D, Z X C) on a mini-screen, with swap keys for other windows on the display and U to unlock a locked auto-tiled window listed below. Pressing a key places or swaps the window immediately; Escape puts it back. 2×, light, with Deskbar at the right (request 103).
 
 ![Dragging a window shows a bottom-right key guide instead of screen hotspots](2026-12-10/191138-dragging-a-window-shows-a-bottom-right-key-guide.png)
+
+### Armada: a press is answered at its control
+
+*13:51* — A decision's choice pressed on Agent Pins, at 2×, in each state the person can meet. Top: Sending… with a turning ring; taken (b-x has had this since 1:43 PM); a word of work from oa pin answer --working; reminded once, with no answer. Bottom: answered in b-x's words; acted on (Decided, set by b-x); not sent, said in error ink with the buttons back; another person's press (kim pressed Ship tonight). The same states show at a plain button, a grid row, a tick, a plan's Approve and a job's Stop (request 109).
+
+![Armada: a press is answered at its control](2026-12-10/135102-armada-a-press-is-answered-at-its-control.png)
 
 ### Armada: Agent Screens shows the chosen project's screens, several at a time
 

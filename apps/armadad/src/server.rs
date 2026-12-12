@@ -126,15 +126,30 @@ pub fn unix_rpc_at(sock_path: &Path, env: &RpcEnvelope, level: u32) -> Result<Rp
 /// [`unix_rpc_at`], its reply waited for as long as `wait` (a slot asked for, which the
 /// daemon may take an hour to give).
 pub fn unix_rpc_within(sock_path: &Path, env: &RpcEnvelope, level: u32, wait: Duration) -> Result<RpcReply, String> {
-    let mut stream = UnixStream::connect(sock_path).map_err(|e| connect_failed(sock_path, &e))?;
+    unix_rpc_tracked(sock_path, env, level, wait).map_err(|e| match e {
+        RpcFailure::BeforeRequest(message) | RpcFailure::AfterRequest(message) => message,
+    })
+}
+
+pub(crate) enum RpcFailure {
+    BeforeRequest(String),
+    AfterRequest(String),
+}
+
+pub(crate) fn unix_rpc_tracked(sock_path: &Path, env: &RpcEnvelope, level: u32, wait: Duration) -> Result<RpcReply, RpcFailure> {
+    let before = |e: std::io::Error| RpcFailure::BeforeRequest(e.to_string());
+    let after = |e: std::io::Error| RpcFailure::AfterRequest(e.to_string());
+    let mut stream = UnixStream::connect(sock_path).map_err(|e| RpcFailure::BeforeRequest(connect_failed(sock_path, &e)))?;
     let _ = stream.set_read_timeout(Some(wait));
-    let line = env.line_at(level).map_err(|e| e.to_string())?;
-    stream.write_all(format!("{line}\n").as_bytes()).map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())?;
+    let line = env.line_at(level).map_err(|e| RpcFailure::BeforeRequest(e.to_string()))?;
+    // The daemon reads a complete line. After the terminating newline has
+    // been sent, the request may act even if we never get a reply.
+    stream.write_all(format!("{line}\n").as_bytes()).map_err(before)?;
+    stream.flush().map_err(after)?;
     let mut reader = BufReader::new(stream);
     let mut reply_line = String::new();
-    reader.read_line(&mut reply_line).map_err(|e| e.to_string())?;
-    serde_json::from_str(&reply_line).map_err(|e| format!("invalid reply from daemon: {e}"))
+    reader.read_line(&mut reply_line).map_err(after)?;
+    serde_json::from_str(&reply_line).map_err(|e| RpcFailure::AfterRequest(format!("invalid reply from daemon: {e}")))
 }
 
 /// This build's word that it takes the people's socket open from the build before it
@@ -319,7 +334,10 @@ fn installed_path(exe: PathBuf) -> PathBuf {
 pub fn run_daemon(state_dir: PathBuf, sock_path: PathBuf) -> Result<(), String> {
     // (Its home holds its state and the account's temporary folder: a daemon without one
     // stops, saying so, rather than keep either where another account reaches.)
-    let home = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute()).ok_or_else(|| "HOME isn’t set (or isn’t a path from /): olo-armadad keeps its state and the account’s temporary folder (~/tmp) in the account’s home, so it needs HOME".to_owned())?;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
+        .ok_or_else(|| "HOME isn’t set (or isn’t a path from /): olo-armadad keeps its state and the account’s temporary folder (~/tmp) in the account’s home, so it needs HOME".to_owned())?;
     let user = std::env::var("USER").unwrap_or_else(|_| olo_armada_proto::DEFAULT_HOST_USER.into());
     // (Said with the folder's name: "io error: Permission denied" in a journal names nothing to mend.)
     std::fs::create_dir_all(&state_dir).map_err(|e| format!("cannot create its state folder {}: {e}", state_dir.display()))?;
@@ -507,6 +525,9 @@ pub fn run_daemon(state_dir: PathBuf, sock_path: PathBuf) -> Result<(), String> 
         libc::signal(libc::SIGURG, handle_sigurg as *const () as libc::sighandler_t);
     }
 
+    // (Presses an older daemon kept on items since acted on, ended before any app lists
+    // them.)
+    engine.take_up_acted();
     let (taking, accepting) = (people.clone(), engine.clone());
     std::thread::Builder::new().name("armadad-accept".into()).spawn(move || taking.take(&accepting)).map_err(|e| format!("cannot start a thread: {e}"))?;
 
@@ -521,6 +542,10 @@ pub fn run_daemon(state_dir: PathBuf, sock_path: PathBuf) -> Result<(), String> 
     // (An older database's history read for Activity, once after an update: begun now that
     // the daemon answers, a step at a time.)
     engine.start_activity_read();
+    // (Keep installed host pieces in step with a release daemon on a background worker, after
+    // the daemon already answers connections.)
+    engine.start_host_sync();
+    engine.start_elevation();
 
     loop {
         engine.ptys.serve_spawns();
@@ -608,6 +633,8 @@ pub fn run_daemon(state_dir: PathBuf, sock_path: PathBuf) -> Result<(), String> 
                 let people_handed = people.file.filter(|_| handing).map(|file| (people.listener.as_raw_fd(), file));
                 let token = write_handoff_file(&handoff_path, &entries).and(jobs_written).and_then(|jobs| crate::handoff::write(&state_dir, &engine, &handoff_path, people_handed, jobs));
                 if let Ok(token) = token {
+                    // (Stop any background host-piece catch-up cleanly before exec.)
+                    engine.stop_host_sync();
                     // (The people's keys channels are opened again to the next build.)
                     engine.keys.close_all();
                     // (Pins' changes counted and not yet written, written now: nothing of
@@ -638,7 +665,11 @@ pub fn run_daemon(state_dir: PathBuf, sock_path: PathBuf) -> Result<(), String> 
                     if handing {
                         olo_armada_pty::set_cloexec(people.listener.as_raw_fd(), false);
                     }
-                    tracing::info!("handing itself to its next build {} ms after it was asked to, {} ms of them waiting for the jobs' steps under way", asked.elapsed().as_millis(), stepped.as_millis());
+                    tracing::info!(
+                        "handing itself to its next build {} ms after it was asked to, {} ms of them waiting for the jobs' steps under way",
+                        asked.elapsed().as_millis(),
+                        stepped.as_millis()
+                    );
                     // (From the very file that said it takes what is handed to it.)
                     let err = match &next {
                         Some(next) => next.exec(handing || !job_entries.is_empty(), &env),
@@ -676,7 +707,9 @@ fn handle_unix_client(engine: Arc<ArmadaEngine>, stream: UnixStream, ask: olo_ar
     let whose = engine.whose(pid);
     if !whose.is_a_persons() {
         let why = match whose {
-            olo_armada_core::endpoints::Whose::Gone => format!("this is the daemon’s own socket, the people’s, and the process that asked ({pid}) is nobody’s: gone, of a run that has ended, or where the daemon can’t see it (another PID namespace)"),
+            olo_armada_core::endpoints::Whose::Gone => format!(
+                "this is the daemon’s own socket, the people’s, and the process that asked ({pid}) is nobody’s: gone, of a run that has ended, or where the daemon can’t see it (another PID namespace)"
+            ),
             _ => format!(
                 "this is the daemon’s own socket, the people’s, and {} ({pid}) is {}, an agent’s: an agent’s `oa` uses the agent’s own socket (`$OLO_ARMADA_SOCK`), which this process’s environment has lost",
                 olo_armada_pty::tree::name_of(pid),

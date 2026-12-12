@@ -34,11 +34,13 @@ pub mod power_button;
 pub mod power_mode;
 pub mod recording;
 pub mod rescue;
+pub mod screen_fill;
 pub mod services;
 pub mod sharing;
 pub mod shortcuts;
 pub mod sound;
 pub mod touchpad;
+pub mod updates;
 pub mod voice;
 pub use notifications::{AppNotifications, CardSize, HistoryView, NoteApp, NoteLook, NoteStyle, NotificationSettings, NotificationState};
 pub use sharing::SharingState;
@@ -102,6 +104,11 @@ pub enum Request {
     /// Chrome), comes forward, from whatever workspace. For launchers run
     /// without a click to take a token from (a link opened from a shell).
     ActivationToken,
+    /// An activation token for a new toplevel of the running program.
+    /// Its output and workspace are the launcher's when this is asked.
+    LaunchActivationToken {
+        pid: i32,
+    },
     /// BeOS "minimize": hide the window; Deskbar shows it greyed out.
     Minimize {
         id: WindowId,
@@ -343,6 +350,10 @@ pub enum Request {
     /// Set the default decoder and whether Automatic may use NVIDIA on battery.
     SetVideoOptions {
         options: VideoSettings,
+    },
+    /// Change only which Chrome the launcher starts.
+    SetChromeChoice {
+        use_installed: bool,
     },
     /// Keep the machine awake (no display sleep, system sleep, screen
     /// saver or lock) until turned off, or for `minutes`. With `lid`,
@@ -700,6 +711,22 @@ pub enum Request {
     InsertText {
         text: String,
     },
+    /// Pin the actual keyboard focus to this window without sending any text.
+    ScreenFillBegin {
+        window: WindowId,
+    },
+    /// Verify the pinned surface and prepare its Wayland text input.
+    ScreenFillReady {
+        guard: String,
+    },
+    /// Dispatch one character to the pinned Wayland text input in this turn.
+    ScreenFillChunk {
+        guard: String,
+        text: screen_fill::SecretText,
+    },
+    ScreenFillEnd {
+        guard: String,
+    },
     /// Press `keys` together and let them go (evdev codes, as a keyboard
     /// sends them: through the keyboard profile, so ⌘ is the person's
     /// command key), into whatever has the keyboard once the asking
@@ -865,6 +892,16 @@ pub enum TouchPhase {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
     Ok,
+    ScreenFillStarted {
+        guard: String,
+    },
+    ScreenFillReady {
+        ready: bool,
+    },
+    ScreenFillDispatched,
+    ScreenFillRefused {
+        reason: screen_fill::Refusal,
+    },
     /// [`Request::HeldModifiers`]: the keys as pressed (Super is `logo`).
     HeldModifiers {
         ctrl: bool,
@@ -880,6 +917,10 @@ pub enum Reply {
     },
     ActivationToken {
         token: String,
+    },
+    LaunchActivationToken {
+        token: String,
+        display: String,
     },
     Windows {
         windows: Vec<WindowInfo>,
@@ -916,6 +957,11 @@ pub enum Reply {
     },
     Keyboards {
         names: Vec<String>,
+        /// Those with Apple's top row (a Magic Keyboard's, a MacBook's
+        /// own on Apple silicon): media keys first, F1–F12 with Fn, and a
+        /// Globe key (`KeyboardSettings::fkeys_first`, `globe_emoji`).
+        #[serde(default)]
+        fn_row: Vec<String>,
     },
     Gpus {
         gpus: Vec<GpuInfo>,
@@ -1551,9 +1597,9 @@ pub struct WindowInfo {
     /// menus they open from, likewise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub popups: Vec<Frame>,
-    /// Its program hasn't yet drawn what it was last asked (a size, a
-    /// state): it is on its way to another frame. Likewise only while it
-    /// is on screen; a window is settled once no window is settling.
+    /// The window's first buffer or requested size is still due, it is
+    /// gliding, or a tiling round still has to move it. Only set while
+    /// the window is on screen.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settling: bool,
     /// Its place in the stack of the windows on screen, every display's,
@@ -1946,6 +1992,9 @@ pub struct Settings {
     pub shortcuts: Option<ShortcutSettings>,
     pub tiling: TilingSettings,
     pub tracker: TrackerSettings,
+    /// Olo's Google Chrome (Preferences ▸ Google Chrome).
+    #[serde(default = "ChromeSettings::deserialized_omitted")]
+    pub chrome: ChromeSettings,
     #[serde(default = "RexSettings::deserialized_omitted")]
     pub rex: RexSettings,
     /// Screen recordings (Screenshot ▸ Record).
@@ -1970,6 +2019,7 @@ pub struct Settings {
     pub security: SecuritySettings,
     pub ai: AiSettings,
     /// Deskbar's live widgets (Preferences ▸ Deskbar).
+    #[serde(default = "deskbar::DeskbarSettings::deserialized_omitted")]
     pub deskbar: deskbar::DeskbarSettings,
 }
 
@@ -2603,6 +2653,28 @@ impl RexGrants {
     }
 }
 
+/// Olo's Google Chrome (`olo-chrome`; Preferences ▸ Google Chrome): which
+/// Chrome it starts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ChromeSettings {
+    /// The Chrome installed on the computer (Google's package, in
+    /// /opt/google/chrome) rather than Olo's own copy: the system keeps
+    /// it up to date, and Olo Passwords doesn't work in it. `olo-chrome`
+    /// asks the first time it starts with no copy of Olo's own and that
+    /// one there. Without it installed, Olo's own copy is started.
+    pub use_installed: bool,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub omitted: OmittedFlag,
+}
+
+impl ChromeSettings {
+    fn deserialized_omitted() -> Self {
+        Self { use_installed: false, omitted: OmittedFlag(true) }
+    }
+}
+
 /// Tracker's settings (Preferences ▸ Tracker).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -3100,13 +3172,18 @@ pub struct GpuInfo {
     /// "Intel Graphics", "NVIDIA RTX PRO 2000 Blackwell Generation Laptop GPU".
     pub name: String,
     pub driver: String,
-    /// The one the computer started on.
+    /// The kernel identifies this as the boot GPU.
     pub boot: bool,
     /// app_server's primary GPU (windows' buffers, the GPU for displays
-    /// without one of their own): the one the computer started on.
+    /// without one of their own).
     pub rendering: bool,
     /// The display connectors wired to it.
     pub connectors: Vec<String>,
+    /// A display controller with no GPU of its own (an Apple silicon
+    /// Mac's): it shows what another card draws. False from an older
+    /// app_server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scanout_only: bool,
     /// The highest priority its driver gives this compositor's work on it
     /// (Intel's xe: 0 low, 1 normal, 2 high), the driver's own answer to
     /// app_server as it took the GPU up
@@ -3226,9 +3303,26 @@ pub struct Appearance {
     pub glow_new_windows: bool,
     /// For how long (seconds).
     pub glow_seconds: u32,
+    /// The pointer: empty for Olo's own (Haiku's cursors, drawn at every
+    /// scale), else an installed cursor theme by its folder's name
+    /// ("Adwaita", GNOME's; `olo_xdg::cursors::themes` lists them). A
+    /// theme that isn't there draws Olo's own. `None` from a client built
+    /// before it (app_server keeps its own), read as Olo's own:
+    /// [`Self::pointer`].
+    #[serde(default = "omitted_pointer", skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<String>,
+}
+
+fn omitted_pointer() -> Option<String> {
+    None
 }
 
 impl Appearance {
+    /// The cursor theme chosen ([`Self::pointer`]): empty for Olo's own.
+    pub fn pointer(&self) -> &str {
+        self.pointer.as_deref().unwrap_or_default()
+    }
+
     /// The palette everything draws with now.
     pub fn palette(&self) -> olo_theme::Palette {
         self.palette_of(&self.look, self.effective_theme)
@@ -3347,6 +3441,7 @@ impl Default for Appearance {
             colors: String::new(),
             glow_new_windows: false,
             glow_seconds: 5,
+            pointer: Some(String::new()),
         }
     }
 }
@@ -3559,6 +3654,13 @@ pub struct KeyboardSettings {
     /// everything that can be picked (windows, controls, menu items);
     /// typing one picks it, or letters what's inside it.
     pub hints: bool,
+    /// Moving and resizing a window from anywhere in it with a key held
+    /// (Preferences ▸ Keyboard), as KDE, Xfce and X11's window managers
+    /// do: the key and the left button move it, the key and the right
+    /// button resize it from the nearest edge or corner. `None` from a
+    /// client built before it (app_server keeps its own), read as off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drag_windows: Option<DragKey>,
     /// How quickly a double press (Control twice, for hints) must come,
     /// in milliseconds: the second press within this of the first.
     pub double_press_ms: u32,
@@ -3741,6 +3843,7 @@ impl Default for Settings {
             shortcuts: None,
             tiling: TilingSettings::default(),
             tracker: TrackerSettings::default(),
+            chrome: ChromeSettings::default(),
             rex: RexSettings::default(),
             screen_recording: ScreenRecordingSettings::default(),
             video: VideoSettings::default(),
@@ -3788,6 +3891,39 @@ impl Default for TouchpadSettings {
     }
 }
 
+/// The key held to move or resize a window from anywhere in it
+/// (`KeyboardSettings::drag_windows`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DragKey {
+    #[default]
+    Off,
+    /// Left Alt. Right Alt can act as AltGr.
+    Alt,
+    /// The Super key (⌘ on a Mac's keyboard, the Windows key).
+    Super,
+}
+
+impl DragKey {
+    pub const ALL: [DragKey; 3] = [DragKey::Off, DragKey::Alt, DragKey::Super];
+
+    /// Its name where it's chosen.
+    pub fn name(self) -> &'static str {
+        match self {
+            DragKey::Off => "Off",
+            DragKey::Alt => "Left Alt",
+            DragKey::Super => "Super (⌘, the Windows key)",
+        }
+    }
+}
+
+impl KeyboardSettings {
+    /// The key that moves and resizes windows from anywhere in them, if any.
+    pub fn drag_key(&self) -> DragKey {
+        self.drag_windows.unwrap_or_default()
+    }
+}
+
 impl Default for KeyboardSettings {
     fn default() -> Self {
         KeyboardSettings {
@@ -3806,6 +3942,7 @@ impl Default for KeyboardSettings {
             caps_lock_control: None,
             find_on_command_tap: None,
             hints: false,
+            drag_windows: None,
             double_press_ms: 400,
             power_button: power_button::PowerButton::default(),
             terminal_apps: ["olo.terminal", "org.gnome.Ptyxis", "org.gnome.Console", "org.gnome.Terminal", "com.mitchellh.ghostty", "foot", "kitty", "Alacritty", "org.wezfurlong.wezterm"]

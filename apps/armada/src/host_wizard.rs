@@ -20,10 +20,11 @@ use olo_kit::{
 use olo_theme::{Rgba, ThemeMode};
 use zeroize::Zeroizing;
 
-use crate::config::{HostEntry, LocalUserConfig, SshAuth};
+use crate::config::{AgentsSudo, HostEntry, LocalUserConfig, SshAuth};
 use crate::host_setup::{
-    DeprovisionProbe, DeprovisionRequest, DeprovisionStep, DeprovisionSuccess, HostProbe, KeptReason, LOGIN_MODE_AGENTS_ARE_YOU, LimitsDone, SetupFailure, SetupMode, SetupProgress, SetupRequest,
-    SetupStep, SetupSuccess, SetupTarget, execute_deprovision, execute_setup, inspect_for_deprovision, inspect_host, plan_setup,
+    AgentScreensDesktop, ContainersProbe, DeprovisionProbe, DeprovisionRequest, DeprovisionStep, DeprovisionSuccess, Fetcher, HostPoolProbe, HostProbe, KeptReason, LOGIN_MODE_AGENTS_ARE_YOU,
+    LimitsDone, LimitsProbe, SetupFailure, SetupMode, SetupProgress, SetupRequest, SetupStep, SetupSuccess, SetupTarget, execute_deprovision, execute_setup, find_local_armadad_binary,
+    inspect_for_deprovision, inspect_host, plan_setup, plan_setup_for_release,
 };
 use crate::transport::HostKey;
 use crate::transport::{default_host_label, parse_ssh_address};
@@ -82,11 +83,21 @@ enum AuthKind {
     KeyFile,
 }
 
+pub(crate) fn elevation_auth_labels() -> Vec<SharedString> {
+    let labels = AuthKind::labels();
+    vec![labels[AuthKind::Agent.index()].clone(), labels[AuthKind::OpRef.index()].clone()]
+}
+
 impl AuthKind {
     const ALL: [AuthKind; 4] = [AuthKind::Auto, AuthKind::Agent, AuthKind::OpRef, AuthKind::KeyFile];
 
     fn labels() -> Vec<SharedString> {
-        vec![olo_kit::words::tr("Auto (SSH Agent or ~/.ssh)").into(), olo_kit::words::tr("SSH Agent (Olo Passwords / 1Password)").into(), olo_kit::words::tr("1Password / Olo Passwords (op://)").into(), olo_kit::words::tr("Private Key File").into()]
+        vec![
+            olo_kit::words::tr("Auto (SSH Agent or ~/.ssh)").into(),
+            olo_kit::words::tr("SSH Agent (Olo Passwords / 1Password)").into(),
+            olo_kit::words::tr("1Password / Olo Passwords (op://)").into(),
+            olo_kit::words::tr("Private Key File").into(),
+        ]
     }
 
     fn index(self) -> usize {
@@ -100,7 +111,7 @@ enum Stage {
     Looking,
     Confirm { probe: Box<HostProbe>, steps: Vec<SetupStep> },
     Working { steps: Vec<SetupStep>, at: usize, done_count: usize, said: String, stopping: bool },
-    Done { success: SetupSuccess },
+    Done { success: Box<SetupSuccess> },
     Failed { failure: SetupFailure },
 }
 
@@ -122,7 +133,7 @@ pub enum WizardMsg {
     InspectResult(u64, Result<(Box<HostProbe>, Vec<SetupStep>), SetupFailure>),
     StartSetup,
     Progress(u64, SetupProgress),
-    SetupResult(u64, Result<SetupSuccess, SetupFailure>),
+    SetupResult(u64, Result<Box<SetupSuccess>, SetupFailure>),
     StopAfterStep,
     Back,
     TryAgain,
@@ -173,6 +184,8 @@ pub struct HostSetupWizard {
     /// The main window can't read its settings and saves nothing (found-7): the host set up
     /// is kept until it quits, which Done says.
     held: bool,
+    /// Preview-only app release override (`--open setup-confirm*`), `None` in normal runs.
+    preview_app_release: Option<String>,
 }
 
 impl HostSetupWizard {
@@ -181,6 +194,150 @@ impl HostSetupWizard {
         // never made shorter, and a short page stood in the tall one's window.)
         let opts = WindowOptions { fixed: true, ..WindowOptions::new("Set Up Olo Agent Armada Host", WIZARD_WIDTH, 120.0).dialog().child() };
         open_window(opts, move |cx| Self { held, ..Self::new(user, default_local, on_complete, cx) });
+    }
+
+    /// Opens the Confirm page for layout lint and pictures (`--open setup-confirm`,
+    /// `--open setup-confirm-older`), planned through the real [`plan_setup_for_release`] against
+    /// a synthetic host. When `older_daemon` is false, the host's host helper, Token Pool
+    /// (`v2026.12.07`), and Agent Screens (`v2026.12.07`, pre-isolation) are behind `v2026.12.10.3`
+    /// so all three steps are planned. When `older_daemon` is true, the host runs `v2026.12.11`
+    /// while this preview app stands in for `v2026.12.10.3`, skipping helper/pool/Agent Screens
+    /// downgrades and showing the older-daemon warning above the plan. Touches no real host.
+    pub fn open_confirm_preview(user: LocalUserConfig, older_daemon: bool, held: bool, on_complete: OnWizardComplete) {
+        let opts = WindowOptions { fixed: true, ..WindowOptions::new("Set Up Olo Agent Armada Host", WIZARD_WIDTH, 120.0).dialog().child() };
+        open_window(opts, move |cx| {
+            let mut this = Self::new(user.clone(), false, on_complete, cx);
+            this.held = held;
+            this.preview_app_release = Some("v2026.12.10.3".into());
+            this.mode = SetupMode::LoginUser;
+            this.label.update(cx, |f, cx| f.set_text("dev-box", cx));
+            this.address.update(cx, |f, cx| f.set_text("dana@dev-box.example", cx));
+            let probe = if older_daemon {
+                HostProbe {
+                    is_local: false,
+                    os: "Linux".into(),
+                    arch: "x86_64".into(),
+                    distro: "Fedora Linux 44".into(),
+                    has_systemd: true,
+                    login_user: "dana".into(),
+                    login_home: "/home/dana".into(),
+                    login_uid: 1000,
+                    is_root: false,
+                    has_sudo: true,
+                    passwordless_sudo: true,
+                    detected_server_ip: Some("203.0.113.7".into()),
+                    fetcher: Some(Fetcher::Curl),
+                    armadad_installed_path: Some("/usr/local/bin/olo-armadad".into()),
+                    armadad_sha256: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                    running_sha256: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                    running_release: Some("v2026.12.11".into()),
+                    pkg_manager: Some("dnf".into()),
+                    account_secrets: Vec::new(),
+                    account_keys_unnamed: 0,
+                    account_ssh_unlooked: 0,
+                    account_temp: None,
+                    temp_clean_days: Some(30),
+                    screen_libs: true,
+                    brush_installed: true,
+                    dedicated_shell: Some("/usr/local/bin/brush".into()),
+                    oa_installed: true,
+                    dedicated_user_exists: false,
+                    dedicated_key_authorized: false,
+                    dedicated_keys_unread: false,
+                    dedicated_linger: true,
+                    quic_wrapper_ready: true,
+                    linger_enabled: true,
+                    service_active: true,
+                    service_enabled: true,
+                    service_unbounded: true,
+                    service_start_limited: true,
+                    daemon_healthy: true,
+                    rex_detected: false,
+                    installed_clis: vec!["claude".into(), "codex".into(), "agy".into(), "pi".into()],
+                    authenticated_pubkey: None,
+                    local_binary_path: find_local_armadad_binary("x86_64").or_else(|| std::env::current_exe().ok()),
+                    existing_receipt: None,
+                    agents_sudo: AgentsSudo::None,
+                    containers: ContainersProbe { lacks: Vec::new(), subids: true, socket: Some(true) },
+                    agent_screens_desktop: AgentScreensDesktop::Installed { isolates: true, tag: Some("v2026.12.11".into()), version: Some("2026.12.11-cccccccc".into()) },
+                    carried_helper_present: false,
+                    any_helper_present: true,
+                    helper_release: Some("v2026.12.11".into()),
+                    host_pool: HostPoolProbe { installed: true, current: false, link: Some("olo-pool-host-newer".into()), release: Some("v2026.12.11".into()) },
+                    limits: LimitsProbe::default(),
+                }
+            } else {
+                HostProbe {
+                    is_local: false,
+                    os: "Linux".into(),
+                    arch: "x86_64".into(),
+                    distro: "Fedora Linux 44".into(),
+                    has_systemd: true,
+                    login_user: "dana".into(),
+                    login_home: "/home/dana".into(),
+                    login_uid: 1000,
+                    is_root: false,
+                    has_sudo: true,
+                    passwordless_sudo: true,
+                    detected_server_ip: Some("203.0.113.7".into()),
+                    fetcher: Some(Fetcher::Curl),
+                    armadad_installed_path: Some("/usr/local/bin/olo-armadad".into()),
+                    armadad_sha256: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                    running_sha256: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                    running_release: Some("v2026.12.10.3".into()),
+                    pkg_manager: Some("dnf".into()),
+                    account_secrets: Vec::new(),
+                    account_keys_unnamed: 0,
+                    account_ssh_unlooked: 0,
+                    account_temp: None,
+                    temp_clean_days: Some(30),
+                    screen_libs: true,
+                    brush_installed: true,
+                    dedicated_shell: Some("/usr/local/bin/brush".into()),
+                    oa_installed: true,
+                    dedicated_user_exists: false,
+                    dedicated_key_authorized: false,
+                    dedicated_keys_unread: false,
+                    dedicated_linger: true,
+                    quic_wrapper_ready: true,
+                    linger_enabled: true,
+                    service_active: true,
+                    service_enabled: true,
+                    service_unbounded: true,
+                    service_start_limited: true,
+                    daemon_healthy: true,
+                    rex_detected: false,
+                    installed_clis: vec!["claude".into(), "codex".into(), "agy".into(), "pi".into()],
+                    authenticated_pubkey: None,
+                    local_binary_path: None,
+                    existing_receipt: None,
+                    agents_sudo: AgentsSudo::None,
+                    containers: ContainersProbe { lacks: Vec::new(), subids: true, socket: Some(true) },
+                    agent_screens_desktop: AgentScreensDesktop::Installed { isolates: false, tag: None, version: Some("2026.12.07-9951366e".into()) },
+                    carried_helper_present: false,
+                    any_helper_present: true,
+                    helper_release: Some("v2026.12.07".into()),
+                    host_pool: HostPoolProbe { installed: true, current: false, link: Some("olo-pool-host-legacy".into()), release: Some("v2026.12.07".into()) },
+                    limits: LimitsProbe::default(),
+                }
+            };
+            let req = SetupRequest {
+                host_id: None,
+                label: "dev-box".into(),
+                target: SetupTarget::Remote { address: "dana@dev-box.example".into(), auth: SshAuth::Auto },
+                mode: SetupMode::LoginUser,
+                user,
+                ssh_keys: crate::config::NEW_HOSTS_SSH_KEYS,
+                take_back_sudo: false,
+                sudo_kept: false,
+                containers: true,
+            };
+            let steps = plan_setup_for_release(&probe, &req, Some("v2026.12.10.3"), Some("2026.12.10-bbbbbbbb"), true).unwrap_or_default();
+            this.last_request = Some(req);
+            this.last_confirm = Some((Box::new(probe.clone()), steps.clone()));
+            this.stage = Stage::Confirm { probe: Box::new(probe), steps };
+            this
+        });
     }
 
     /// The wizard for a host already listed: to bring it up to date (a newer daemon,
@@ -304,6 +461,7 @@ impl HostSetupWizard {
             tick: None,
             on_complete,
             held: false,
+            preview_app_release: None,
         }
     }
 
@@ -374,7 +532,17 @@ impl HostSetupWizard {
             label
         };
 
-        Ok(SetupRequest { host_id: self.host_id.clone(), label: resolved_label, target, mode, take_back_sudo: self.take_back_sudo, sudo_kept: self.sudo_kept, containers: self.containers, user, ssh_keys: self.ssh_keys })
+        Ok(SetupRequest {
+            host_id: self.host_id.clone(),
+            label: resolved_label,
+            target,
+            mode,
+            take_back_sudo: self.take_back_sudo,
+            sudo_kept: self.sudo_kept,
+            containers: self.containers,
+            user,
+            ssh_keys: self.ssh_keys,
+        })
     }
 
     fn begin_inspect(&mut self, cx: &mut Cx<Self>) {
@@ -428,8 +596,13 @@ impl HostSetupWizard {
         let turn = self.turn;
         let stop_flag = Arc::new(AtomicBool::new(false));
         self.stop_flag = stop_flag.clone();
-        self.stage =
-            Stage::Working { steps: steps.clone(), at: 0, done_count: 0, said: if steps.is_empty() { olo_kit::words::tr("Verifying live connection…").into() } else { olo_kit::words::tr("Connecting…").into() }, stopping: false };
+        self.stage = Stage::Working {
+            steps: steps.clone(),
+            at: 0,
+            done_count: 0,
+            said: if steps.is_empty() { olo_kit::words::tr("Verifying live connection…").into() } else { olo_kit::words::tr("Connecting…").into() },
+            stopping: false,
+        };
         self.set_busy_timer(steps.is_empty(), cx);
         cx.invalidate();
 
@@ -439,7 +612,7 @@ impl HostSetupWizard {
             let res = execute_setup(&req, &probe, &steps, None, sudo_pw, stop_flag, move |p| {
                 m_prog.send(WizardMsg::Progress(turn, p));
             });
-            messenger.send(WizardMsg::SetupResult(turn, res));
+            messenger.send(WizardMsg::SetupResult(turn, res.map(Box::new)));
         });
     }
 
@@ -463,11 +636,15 @@ impl HostSetupWizard {
         let div_x = wizard_divider();
         let control_w = box_inner_width();
 
-        let target_menu = MenuField::new("wizard-target", vec![olo_kit::words::tr("Remote Linux Host (SSH)").into(), olo_kit::words::tr("This Computer (local)").into()], usize::from(self.target_kind == TargetKind::Local))
-            .label("Target:")
-            .divider(div_x)
-            .width(control_w)
-            .on_change(cx.msg_with(|i: &usize| WizardMsg::SetTarget(*i)));
+        let target_menu = MenuField::new(
+            "wizard-target",
+            vec![olo_kit::words::tr("Remote Linux Host (SSH)").into(), olo_kit::words::tr("This Computer (local)").into()],
+            usize::from(self.target_kind == TargetKind::Local),
+        )
+        .label("Target:")
+        .divider(div_x)
+        .width(control_w)
+        .on_change(cx.msg_with(|i: &usize| WizardMsg::SetTarget(*i)));
 
         let mut host_box = BBox::new("Host & Access").child(target_menu).child(TextControl::new(cx, &self.label).label("Host Label:").divider(div_x));
 
@@ -505,7 +682,6 @@ impl HostSetupWizard {
             }
 
             host_box = host_box.child(mode_menu).child(mode_said(self.mode, false, div_x));
-
         } else {
             host_box = host_box.child(mode_said(SetupMode::LoginUser, true, div_x));
         }
@@ -597,6 +773,13 @@ impl HostSetupWizard {
         if let Some(line) = probe.limits_unraised_line() {
             col = col.child(StringView::new(line).small(true).wrap(true));
         }
+        // (Set Up from an older app onto a host already running a newer Olo daemon release:
+        // warn plainly in words before replacing the daemon with an older build.)
+        let app_release = self.preview_app_release.clone().or_else(crate::update_bar::current_app_release);
+        if let Some(warn) = probe.older_daemon_warning(steps, app_release.as_deref()) {
+            let p = theme::palette();
+            col = col.child(StringView::new(warn).small(true).bold(true).color(crate::warning_ink_on(p.panel_background, &p)).wrap(true));
+        }
         // (The passwordless sudo an earlier Set Up gave the agents' account, which Set Up
         // gives no more: said, in warning ink, with its Take Back; one written by hand named
         // and left.)
@@ -617,7 +800,11 @@ impl HostSetupWizard {
         // installed and the host has no package manager Set Up knows, said instead.)
         if !probe.containers.ready() {
             if probe.pkg_manager.is_none() && !probe.containers.lacks.is_empty() {
-                col = col.child(StringView::new("Agents here can\u{2019}t run containers: this host lacks some of what podman needs, and Set Up knows no package manager on this host to install it with.").small(true).wrap(true));
+                col = col.child(
+                    StringView::new("Agents here can\u{2019}t run containers: this host lacks some of what podman needs, and Set Up knows no package manager on this host to install it with.")
+                        .small(true)
+                        .wrap(true),
+                );
             } else {
                 col = col.child(CheckBox::new("Let agents here run containers (podman)", self.containers).id("wizard-containers").on_toggle(cx.msg_with(|on: &bool| WizardMsg::ToggleContainers(*on))));
             }
@@ -775,13 +962,24 @@ impl HostSetupWizard {
     }
 
     fn render_done(&self, success: &SetupSuccess, cx: &mut Cx<Self>) -> Element {
-        let mut rows = vec![("Address:", success.host_entry.address.clone()), ("Daemon:", olo_kit::tr!("olo-armadad v{} active", success.daemon_version)), ("Transport:", success.transport_label.clone())];
+        let mut rows =
+            vec![("Address:", success.host_entry.address.clone()), ("Daemon:", olo_kit::tr!("olo-armadad v{} active", success.daemon_version)), ("Transport:", success.transport_label.clone())];
         if success.rex_untouched {
             rows.push(("Olo Rex:", olo_kit::words::tr("Untouched").into()));
         }
         if let Some(limits) = &success.limits {
             rows.push(("Limits:", limits.row()));
         }
+        if !success.screens_held.is_empty() {
+            rows.push(("Agent Screens:", olo_kit::tr!("Waiting for {} to stop", success.screens_held.join(", "))));
+        }
+
+        let p = theme::palette();
+        let warn_ink = crate::warning_ink_on(p.panel_background, &p);
+        let held_note = (!success.screens_held.is_empty()).then(|| {
+            let names = success.screens_held.join(", ");
+            olo_kit::tr!("Agent Screens will update automatically once {} stops. Running screens were not interrupted.", names)
+        });
 
         AlertFrame::new("info")
             .child(alert_title(olo_kit::tr!("{} Is Ready", success.host_entry.shown_label())))
@@ -801,6 +999,8 @@ impl HostSetupWizard {
             .child(key_value_well("wizard-done-well", &rows))
             // (What of the host's limits takes effect only later, or not at all: under its row.)
             .children(success.limits.as_ref().and_then(LimitsDone::notes).map(|notes| div().pt(px(m::TIGHT)).child(StringView::new(notes).small(true).dim(true).wrap(true))))
+            .children(held_note.map(|note| div().pt(px(m::TIGHT)).child(StringView::new(note).small(true).color(warn_ink).wrap(true))))
+            .children(success.deferred_notes.iter().map(|note| div().pt(px(m::TIGHT)).child(StringView::new(note.clone()).small(true).color(warn_ink).wrap(true))))
             .child(div().h(px(m::SPACING)).flex_shrink_0())
             .child(button_row().child(Button::new("Done").default(true).on_click(cx.msg(WizardMsg::Close))))
             .into_element()
@@ -815,7 +1015,11 @@ impl HostSetupWizard {
         let mut frame = AlertFrame::new(icon).child(alert_title(failure.title.clone())).child(div().h(px(m::TIGHT)).flex_shrink_0()).child(StringView::new(failure.detail.clone()).wrap(true));
 
         if !failure.completed_steps.is_empty() {
-            let heading = if failure.title == olo_kit::words::tr("Setup Stopped") || failure.title == olo_kit::words::tr("Deprovision Stopped") { "Completed before stopping:" } else { "Completed before failure:" };
+            let heading = if failure.title == olo_kit::words::tr("Setup Stopped") || failure.title == olo_kit::words::tr("Deprovision Stopped") {
+                "Completed before stopping:"
+            } else {
+                "Completed before failure:"
+            };
             frame = frame.child(div().h(px(m::TIGHT)).flex_shrink_0()).child(render_completed_steps_box("wizard-partial-done", heading, &failure.completed_steps));
         }
 
@@ -1712,7 +1916,11 @@ impl HostDeprovisionWizard {
 
         let confirm_title = if steps.is_empty() {
             // (Not "clean" where a record of Set Up's couldn't be read: what Deprovision keeps for it stands.)
-            if (has_leftover && !self.remove_data_and_user) || probe.receipt_unread.any() { olo_kit::tr!("Nothing to Remove on {}", self.host_label) } else { olo_kit::tr!("{} Is Already Clean", self.host_label) }
+            if (has_leftover && !self.remove_data_and_user) || probe.receipt_unread.any() {
+                olo_kit::tr!("Nothing to Remove on {}", self.host_label)
+            } else {
+                olo_kit::tr!("{} Is Already Clean", self.host_label)
+            }
         } else {
             olo_kit::tr!("Deprovision {}", self.host_label)
         };
@@ -1729,14 +1937,30 @@ impl HostDeprovisionWizard {
         if steps.is_empty() {
             // (What was kept, in a whole sentence of its own for each: its verb agrees with it.)
             let kept_said = |remove_entry: bool| match (probe.dedicated_user_exists, probe.has_user_state_dir, remove_entry) {
-                (true, true, true) => olo_kit::words::tr("No Olo Agent Armada binaries or systemd services are installed. The olo-agent-armada account and ~/.local/state/olo-armada were kept as requested. Click Remove Host to remove this entry from this computer, or go Back and check the removal box to delete them."),
-                (true, true, false) => olo_kit::words::tr("No Olo Agent Armada binaries or systemd services are installed. The olo-agent-armada account and ~/.local/state/olo-armada were kept as requested. Go Back and check the removal box if you want to delete them."),
-                (true, false, true) => olo_kit::words::tr("No Olo Agent Armada binaries or systemd services are installed. The olo-agent-armada account and /home/olo-agent-armada were kept as requested. Click Remove Host to remove this entry from this computer, or go Back and check the removal box to delete them."),
-                (true, false, false) => olo_kit::words::tr("No Olo Agent Armada binaries or systemd services are installed. The olo-agent-armada account and /home/olo-agent-armada were kept as requested. Go Back and check the removal box if you want to delete them."),
-                (false, true, true) => olo_kit::words::tr("No Olo Agent Armada binaries or systemd services are installed. ~/.local/state/olo-armada was kept as requested. Click Remove Host to remove this entry from this computer, or go Back and check the removal box to delete it."),
-                (false, true, false) => olo_kit::words::tr("No Olo Agent Armada binaries or systemd services are installed. ~/.local/state/olo-armada was kept as requested. Go Back and check the removal box if you want to delete it."),
-                (false, false, true) => olo_kit::words::tr("No Olo Agent Armada binaries or systemd services are installed. Existing state was kept as requested. Click Remove Host to remove this entry from this computer, or go Back and check the removal box to delete it."),
-                (false, false, false) => olo_kit::words::tr("No Olo Agent Armada binaries or systemd services are installed. Existing state was kept as requested. Go Back and check the removal box if you want to delete it."),
+                (true, true, true) => olo_kit::words::tr(
+                    "No Olo Agent Armada binaries or systemd services are installed. The olo-agent-armada account and ~/.local/state/olo-armada were kept as requested. Click Remove Host to remove this entry from this computer, or go Back and check the removal box to delete them.",
+                ),
+                (true, true, false) => olo_kit::words::tr(
+                    "No Olo Agent Armada binaries or systemd services are installed. The olo-agent-armada account and ~/.local/state/olo-armada were kept as requested. Go Back and check the removal box if you want to delete them.",
+                ),
+                (true, false, true) => olo_kit::words::tr(
+                    "No Olo Agent Armada binaries or systemd services are installed. The olo-agent-armada account and /home/olo-agent-armada were kept as requested. Click Remove Host to remove this entry from this computer, or go Back and check the removal box to delete them.",
+                ),
+                (true, false, false) => olo_kit::words::tr(
+                    "No Olo Agent Armada binaries or systemd services are installed. The olo-agent-armada account and /home/olo-agent-armada were kept as requested. Go Back and check the removal box if you want to delete them.",
+                ),
+                (false, true, true) => olo_kit::words::tr(
+                    "No Olo Agent Armada binaries or systemd services are installed. ~/.local/state/olo-armada was kept as requested. Click Remove Host to remove this entry from this computer, or go Back and check the removal box to delete it.",
+                ),
+                (false, true, false) => olo_kit::words::tr(
+                    "No Olo Agent Armada binaries or systemd services are installed. ~/.local/state/olo-armada was kept as requested. Go Back and check the removal box if you want to delete it.",
+                ),
+                (false, false, true) => olo_kit::words::tr(
+                    "No Olo Agent Armada binaries or systemd services are installed. Existing state was kept as requested. Click Remove Host to remove this entry from this computer, or go Back and check the removal box to delete it.",
+                ),
+                (false, false, false) => olo_kit::words::tr(
+                    "No Olo Agent Armada binaries or systemd services are installed. Existing state was kept as requested. Go Back and check the removal box if you want to delete it.",
+                ),
             };
             // (Where Set Up's record couldn't be read, the account kept isn't said to be one from
             // before Set Up: the record's sentence says why it stays.)
@@ -1859,7 +2083,10 @@ impl HostDeprovisionWizard {
                 .child(div().h(px(m::TIGHT)).flex_shrink_0())
                 .child(TextControl::new(cx, &self.sudo_pw).label("Sudo Password:").divider(div_x))
                 .child(
-                    div().pl(px(div_x)).pt(px(2.0)).child(StringView::new(olo_kit::tr!("Passwordless sudo is off for {}. Used once and never saved.", probe.login_user)).small(true).dim(true).wrap(true)),
+                    div()
+                        .pl(px(div_x))
+                        .pt(px(2.0))
+                        .child(StringView::new(olo_kit::tr!("Passwordless sudo is off for {}. Used once and never saved.", probe.login_user)).small(true).dim(true).wrap(true)),
                 );
             col = col.child(sudo_sec);
         }
@@ -1993,7 +2220,11 @@ impl HostDeprovisionWizard {
         let icon = if failure.is_cant { "warning" } else { "stop" };
         let mut frame = AlertFrame::new(icon).child(alert_title(failure.title.clone())).child(div().h(px(m::TIGHT)).flex_shrink_0()).child(StringView::new(failure.detail.clone()).wrap(true));
         if !failure.completed_steps.is_empty() {
-            let heading = if failure.title == olo_kit::words::tr("Setup Stopped") || failure.title == olo_kit::words::tr("Deprovision Stopped") { "Completed before stopping:" } else { "Completed before failure:" };
+            let heading = if failure.title == olo_kit::words::tr("Setup Stopped") || failure.title == olo_kit::words::tr("Deprovision Stopped") {
+                "Completed before stopping:"
+            } else {
+                "Completed before failure:"
+            };
             frame = frame.child(div().h(px(m::TIGHT)).flex_shrink_0()).child(render_completed_steps_box("deprov-partial-done", heading, &failure.completed_steps));
         }
         if !failure.output.trim().is_empty() {

@@ -17,10 +17,10 @@ pub mod session;
 pub mod tree;
 
 pub use init::{SuperviseAnswer, SuperviseAsk};
-pub use proc_stats::{ProcSnapshot, ProcTable};
 pub use job::{JobHandoff, JobTerm};
+pub use proc_stats::{ProcSnapshot, ProcTable};
 pub use pty::{HandedEnd, HandoffEntry, Inherit, PtyError, PtySpawnConfig, SpawnedPty, ended_unwaited, set_cloexec};
-pub use session::{CopySlot, PtyEvent, PtyManager, PtySession, SNAPSHOT_WAIT, ScreenLook, Snapshot};
+pub use session::{CopySlot, InputScreen, InputScreenStamp, PromptWrite, PtyEvent, PtyManager, PtySession, SNAPSHOT_WAIT, ScreenLook, Snapshot};
 
 #[cfg(test)]
 #[path = "../../armada-proto/tests/starts/read.rs"]
@@ -37,14 +37,18 @@ mod tests {
     #[test]
     fn every_program_the_daemon_starts_is_made_by_fds_command() {
         let found = crate::starts_read::starts_otherwise(std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
-        assert_eq!(found, [
-            "src/init.rs: let supervisor = unsafe { libc::fork() };",
-            "src/init.rs: let workload = unsafe { libc::fork() };",
-            "src/init.rs: unsafe { libc::execvp(ptrs[0], ptrs.as_ptr()) };",
-            "src/init.rs: let mut cmd = Command::new(program);",
-            "src/init.rs: let mut cmd = Command::new(program);",
-            "src/pty.rs: let pid = unsafe { libc::fork() };",
-            "src/pty.rs: libc::execvpe(c_program.as_ptr(), c_argv_ptrs.as_ptr(), c_env_ptrs.as_ptr());",
-        ], "a program started other than by `olo_armada_proto::fds::command`");
+        assert_eq!(
+            found,
+            [
+                "src/init.rs: let supervisor = unsafe { libc::fork() };",
+                "src/init.rs: let workload = unsafe { libc::fork() };",
+                "src/init.rs: unsafe { libc::execvp(ptrs[0], ptrs.as_ptr()) };",
+                "src/init.rs: let mut cmd = Command::new(program);",
+                "src/init.rs: let mut cmd = Command::new(program);",
+                "src/pty.rs: let pid = unsafe { libc::fork() };",
+                "src/pty.rs: libc::execvpe(c_program.as_ptr(), c_argv_ptrs.as_ptr(), c_env_ptrs.as_ptr());",
+            ],
+            "a program started other than by `olo_armada_proto::fds::command`"
+        );
     }
 }

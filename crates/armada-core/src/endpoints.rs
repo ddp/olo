@@ -520,11 +520,7 @@ fn claim(root: &Path, state: &Path) -> Result<(), String> {
         Ok(mut f) => f.write_all(me).map_err(|e| format!("{}: {e}", mark.display())),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let said = read_small(&mark).unwrap_or_default();
-            if said == me {
-                Ok(())
-            } else {
-                Err(format!("{} holds another daemon's agents (its state folder: {})", root.display(), String::from_utf8_lossy(&said)))
-            }
+            if said == me { Ok(()) } else { Err(format!("{} holds another daemon's agents (its state folder: {})", root.display(), String::from_utf8_lossy(&said))) }
         }
         Err(e) => Err(format!("{}: {e}", mark.display())),
     }
@@ -598,7 +594,8 @@ fn watch_runs(engine: Weak<ArmadaEngine>, late: bool) -> Result<RunsWatch, Strin
     let owned = |fd: libc::c_int, what: &str| -> Result<Arc<OwnedFd>, String> {
         if fd < 0 {
             let e = std::io::Error::last_os_error();
-            let whose = if what == "inotify" && e.raw_os_error() == Some(libc::EMFILE) { " (the account's inotify instances, fs.inotify.max_user_instances, or the daemon's descriptors used up)" } else { "" };
+            let whose =
+                if what == "inotify" && e.raw_os_error() == Some(libc::EMFILE) { " (the account's inotify instances, fs.inotify.max_user_instances, or the daemon's descriptors used up)" } else { "" };
             return Err(format!("{what}: {e}{whose}"));
         }
         // SAFETY: just made, ours alone.
@@ -609,94 +606,96 @@ fn watch_runs(engine: Weak<ArmadaEngine>, late: bool) -> Result<RunsWatch, Strin
     // SAFETY: eventfd takes a count and flags.
     let ended = owned(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) }, "its eventfd")?;
     let watch = RunsWatch { inotify: inotify.clone(), ended: ended.clone() };
-    std::thread::Builder::new().name("agent-runs-watch".into()).spawn(move || {
-        let (fd, end) = (inotify.as_raw_fd(), ended.as_raw_fd());
-        let mut buf = [0u8; 4096];
-        let mut told: Option<std::time::Instant> = None;
-        // (Whether inotify has events within `ms`, -1 till it has; None once the watch is
-        // dropped, or inotify can't be waited on.)
-        let wait = |ms: libc::c_int| -> Option<bool> {
+    std::thread::Builder::new()
+        .name("agent-runs-watch".into())
+        .spawn(move || {
+            let (fd, end) = (inotify.as_raw_fd(), ended.as_raw_fd());
+            let mut buf = [0u8; 4096];
+            let mut told: Option<std::time::Instant> = None;
+            // (Whether inotify has events within `ms`, -1 till it has; None once the watch is
+            // dropped, or inotify can't be waited on.)
+            let wait = |ms: libc::c_int| -> Option<bool> {
+                loop {
+                    let mut fds = [libc::pollfd { fd, events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: end, events: libc::POLLIN, revents: 0 }];
+                    // SAFETY: two pollfds of ours.
+                    let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) };
+                    if ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if ready < 0 || fds[1].revents != 0 || fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                        return None;
+                    }
+                    return Some(fds[0].revents & libc::POLLIN != 0);
+                }
+            };
+            // (The watch and what befell it, of each event read: `struct inotify_event`.)
+            let read = |buf: &mut [u8], events: &mut Vec<(i32, u32)>| -> isize {
+                // SAFETY: reads into a buffer of ours from the inotify descriptor, which lives as
+                // long as this thread.
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                let mut at = 0;
+                while n > 0 && at + 16 <= n as usize {
+                    let field = |i: usize| [buf[at + i], buf[at + i + 1], buf[at + i + 2], buf[at + i + 3]];
+                    events.push((i32::from_ne_bytes(field(0)), u32::from_ne_bytes(field(4))));
+                    at += 16 + u32::from_ne_bytes(field(12)) as usize;
+                }
+                n
+            };
+            // (Made late: every run open now watched, then each looked at once and the screens
+            // told again, as at a queue that overflowed, so what befell a run while nothing
+            // watched is seen: its sockets removed, made again; its folder gone, cut off. Here,
+            // never on the start that made the watch, which may be a run's mend, under its lock.)
+            if late {
+                let Some(engine) = engine.upgrade() else { return };
+                let runs = engine.endpoints.watch_open(fd);
+                if !runs.is_empty() {
+                    engine.sockets_changed(&runs);
+                }
+                engine.screens_changed();
+                told = Some(std::time::Instant::now());
+            }
             loop {
-                let mut fds = [libc::pollfd { fd, events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: end, events: libc::POLLIN, revents: 0 }];
-                // SAFETY: two pollfds of ours.
-                let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) };
-                if ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if ready < 0 || fds[1].revents != 0 || fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                    return None;
-                }
-                return Some(fds[0].revents & libc::POLLIN != 0);
-            }
-        };
-        // (The watch and what befell it, of each event read: `struct inotify_event`.)
-        let read = |buf: &mut [u8], events: &mut Vec<(i32, u32)>| -> isize {
-            // SAFETY: reads into a buffer of ours from the inotify descriptor, which lives as
-            // long as this thread.
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-            let mut at = 0;
-            while n > 0 && at + 16 <= n as usize {
-                let field = |i: usize| [buf[at + i], buf[at + i + 1], buf[at + i + 2], buf[at + i + 3]];
-                events.push((i32::from_ne_bytes(field(0)), u32::from_ne_bytes(field(4))));
-                at += 16 + u32::from_ne_bytes(field(12)) as usize;
-            }
-            n
-        };
-        // (Made late: every run open now watched, then each looked at once and the screens
-        // told again, as at a queue that overflowed, so what befell a run while nothing
-        // watched is seen: its sockets removed, made again; its folder gone, cut off. Here,
-        // never on the start that made the watch, which may be a run's mend, under its lock.)
-        if late {
-            let Some(engine) = engine.upgrade() else { return };
-            let runs = engine.endpoints.watch_open(fd);
-            if !runs.is_empty() {
-                engine.sockets_changed(&runs);
-            }
-            engine.screens_changed();
-            told = Some(std::time::Instant::now());
-        }
-        loop {
-            let mut events = Vec::new();
-            match wait(-1) {
-                None => return,
-                Some(false) => continue,
-                Some(true) => {}
-            }
-            if read(&mut buf, &mut events) <= 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return;
-            }
-            let began = std::time::Instant::now();
-            loop {
-                match wait(300) {
+                let mut events = Vec::new();
+                match wait(-1) {
                     None => return,
-                    Some(false) => break,
-                    Some(true) if began.elapsed() > Duration::from_secs(2) => break,
+                    Some(false) => continue,
                     Some(true) => {}
                 }
-                read(&mut buf, &mut events);
+                if read(&mut buf, &mut events) <= 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return;
+                }
+                let began = std::time::Instant::now();
+                loop {
+                    match wait(300) {
+                        None => return,
+                        Some(false) => break,
+                        Some(true) if began.elapsed() > Duration::from_secs(2) => break,
+                        Some(true) => {}
+                    }
+                    read(&mut buf, &mut events);
+                }
+                let Some(engine) = engine.upgrade() else { return };
+                let (runs, screens) = engine.endpoints.sort_events(&events);
+                if !runs.is_empty() {
+                    engine.sockets_changed(&runs);
+                }
+                if !screens {
+                    continue;
+                }
+                if let Some(at) = told
+                    && at.elapsed() < Duration::from_secs(1)
+                {
+                    std::thread::sleep(Duration::from_secs(1) - at.elapsed());
+                }
+                engine.screens_changed();
+                told = Some(std::time::Instant::now());
             }
-            let Some(engine) = engine.upgrade() else { return };
-            let (runs, screens) = engine.endpoints.sort_events(&events);
-            if !runs.is_empty() {
-                engine.sockets_changed(&runs);
-            }
-            if !screens {
-                continue;
-            }
-            if let Some(at) = told
-                && at.elapsed() < Duration::from_secs(1)
-            {
-                std::thread::sleep(Duration::from_secs(1) - at.elapsed());
-            }
-            engine.screens_changed();
-            told = Some(std::time::Instant::now());
-        }
-    })
-    // (Not begun: the watch let go here with no thread to tell, its descriptors closed.)
-    .map_err(|e| format!("its thread: {e}"))?;
+        })
+        // (Not begun: the watch let go here with no thread to tell, its descriptors closed.)
+        .map_err(|e| format!("its thread: {e}"))?;
     Ok(watch)
 }
 
@@ -859,6 +858,14 @@ impl Endpoints {
     fn watch_run(&self, engine: &Arc<ArmadaEngine>, run: &Path) {
         if let Some(fd) = self.watch_fd(engine) {
             watch_screens(fd, run);
+        }
+    }
+
+    /// The account's own runtime screens folder (`runtime/olo-screens`) watched via the shared
+    /// inotify descriptor so stopping an account screen wakes `HostSync` with zero timers.
+    pub fn watch_account_screens(&self, engine: &Arc<ArmadaEngine>, runtime: &Path) {
+        if let Some(fd) = self.watch_fd(engine) {
+            watch_screens(fd, runtime);
         }
     }
 
@@ -1133,13 +1140,7 @@ impl Endpoints {
             spawn: self.spawns.fetch_add(1, Ordering::SeqCst) + 1,
             dir,
             run,
-            listening: Mutex::new(Listening {
-                daemon: Arc::new(daemon),
-                keys: Arc::new(keys),
-                files: [Some(daemon_file), Some(keys_file)],
-                remade: Vec::new(),
-                cut_off: None,
-            }),
+            listening: Mutex::new(Listening { daemon: Arc::new(daemon), keys: Arc::new(keys), files: [Some(daemon_file), Some(keys_file)], remade: Vec::new(), cut_off: None }),
             closed: AtomicBool::new(false),
             connections: Mutex::new(HashMap::new()),
             next_connection: AtomicU64::new(0),
@@ -1734,7 +1735,9 @@ fn serve_counted(engine: &Arc<ArmadaEngine>, stream: UnixStream, principal: Prin
                 // taking nothing.)
                 // (Its pid and user too, which every kernel says: a hook's sender where the
                 // kernel gives no pidfd, before Linux 6.5.)
-                let asker = matches!(env.request, olo_armada_proto::Request::SlotAcquire { .. } | olo_armada_proto::Request::AgentHook { .. } | olo_armada_proto::Request::Wait { .. }).then(|| peer_pidfd(&out)).flatten();
+                let asker = matches!(env.request, olo_armada_proto::Request::SlotAcquire { .. } | olo_armada_proto::Request::AgentHook { .. } | olo_armada_proto::Request::Wait { .. })
+                    .then(|| peer_pidfd(&out))
+                    .flatten();
                 let cred = peer_cred(&out);
                 env.caller = CallerContext {
                     principal: principal.clone(),

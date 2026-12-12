@@ -36,6 +36,9 @@ use sha2::Digest as _;
 
 use super::ArmadaEngine;
 
+#[path = "home_upload.rs"]
+pub(crate) mod upload;
+
 /// How many links one path may be led through before it is taken for a loop (as Linux's
 /// own `ELOOP`).
 const MAX_LINKS: usize = 40;
@@ -49,13 +52,19 @@ const MAX_WAITING: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Unfound {
     /// It leads out of home: by `..` above it, or through a link to `target` elsewhere.
-    Out { target: Option<String> },
+    Out {
+        target: Option<String>,
+    },
     Missing,
     /// A part on the way is a file, not a folder.
     NotFolder,
     Denied,
     Loop,
-    TooLong { what: &'static str, bytes: usize, most: usize },
+    TooLong {
+        what: &'static str,
+        bytes: usize,
+        most: usize,
+    },
     Other(String),
 }
 
@@ -417,7 +426,7 @@ impl Home {
             // SAFETY: a name the kernel ended with a nul, in the entry just read.
             let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
             let name = OsStr::from_bytes(name.to_bytes());
-            if name == "." || name == ".." || (!hidden && name.as_bytes().starts_with(b".")) {
+            if name == "." || name == ".." || upload::staging_name(name.as_bytes()) || (!hidden && name.as_bytes().starts_with(b".")) {
                 continue;
             }
             let Some(item) = self.item(&found, name) else { continue };
@@ -785,6 +794,7 @@ fn said_changes(home: &Home, out: &Out, dirs: &HashMap<PathBuf, Vec<String>>, ch
             }
         } else if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
             && let Some((dir, _)) = dirs.get_key_value(parent)
+            && !upload::staging_name(name.as_bytes())
         {
             match touched.iter_mut().find(|(d, _)| *d == dir) {
                 Some((_, names)) if !names.iter().any(|n| n == name) => names.push(name.to_owned()),
@@ -892,7 +902,9 @@ pub(crate) fn get(engine: &ArmadaEngine, path: &str, out: &mut UnixStream) -> Op
         }
     }
     let after = stat_of(file.as_raw_fd()).ok();
-    let same = after.is_some_and(|a| a.st_size == before.st_size && a.st_mtime == before.st_mtime && a.st_mtime_nsec == before.st_mtime_nsec && a.st_ctime == before.st_ctime && a.st_ctime_nsec == before.st_ctime_nsec);
+    let same = after.is_some_and(|a| {
+        a.st_size == before.st_size && a.st_mtime == before.st_mtime && a.st_mtime_nsec == before.st_mtime_nsec && a.st_ctime == before.st_ctime && a.st_ctime_nsec == before.st_ctime_nsec
+    });
     if !same {
         return Some(FileAnswer::refused("changed", format!("{shown} changed while it was read: open it again")));
     }

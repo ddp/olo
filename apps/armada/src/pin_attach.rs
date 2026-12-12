@@ -80,7 +80,7 @@ impl PinsPane {
         };
         let going = person.then(|| self.attach_progress.get(&slot).cloned()).flatten();
         let said = person.then(|| self.attach_said.get(&slot).cloned()).flatten();
-        let sending = person && self.sending.contains_key(&pin.name);
+        let sending = person && self.sending_on(&pin.name).is_some();
         let full = files.len() + self.pressing.get(&slot).map_or(0, |held| held.files.files().len()) >= attach.most;
         let of = AttachFor::Pin(slot);
 
@@ -401,7 +401,13 @@ impl ArmadaApp {
 /// block's progress told to its block: what the press names them by (none where nothing is
 /// attached). One that can't be put: those put before it taken away again, and why, in
 /// words.
-pub(super) fn put_press_files(conn: &Arc<crate::transport::ArmadaConn>, tree_id: &str, owner: &str, files: Vec<(PinSlot, Vec<Attached>)>, told: &olo_kit::Messenger<Msg>) -> Result<Option<PinAttached>, String> {
+pub(super) fn put_press_files(
+    conn: &Arc<crate::transport::ArmadaConn>,
+    tree_id: &str,
+    owner: &str,
+    files: Vec<(PinSlot, Vec<Attached>)>,
+    told: &olo_kit::Messenger<Msg>,
+) -> Result<Option<PinAttached>, String> {
     if files.is_empty() {
         return Ok(None);
     }
@@ -579,9 +585,9 @@ mod tests {
 
     /// Deploy pressed, as its button does.
     fn press(window: &WindowHandle<ArmadaApp>) {
-        ask(window, |app, cx| app.message(Msg::Pins(PinsMsg::Press { pin: "deploy".into(), action: "deploy".into(), row: None, label: "Deploy".into(), button: "deploy".into() }), cx));
+        ask(window, |app, cx| app.message(Msg::Pins(PinsMsg::Press { pin: "deploy".into(), action: "deploy".into(), row: None, button: "deploy".into() }), cx));
         let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while !ask(window, |app, _| app.pins_pane.sending.is_empty()) {
+        while ask(window, |app, _| app.pins_pane.locals.values().any(|l| l.asking)) {
             assert!(std::time::Instant::now() < until, "the press never ended");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -726,7 +732,8 @@ mod tests {
         assert!(names.contains(&"Attach…") && names.contains(&"For b-x, sent with this pin’s next press"), "{names:?}");
         let program = asking("p-1", 1, 1);
         let owners = std::collections::HashMap::from([("p-1".to_owned(), (CliKind::Command, true))]);
-        let trees = lint.trees(&WindowOptions::new("Drawn", 320.0, 200.0), move |_| crate::pin_draw::PinDrawing::fresh(program.clone(), 290.0, Vec::new(), None, Default::default()).owned_by(owners.clone()));
+        let trees =
+            lint.trees(&WindowOptions::new("Drawn", 320.0, 200.0), move |_| crate::pin_draw::PinDrawing::fresh(program.clone(), 290.0, Vec::new(), None, Default::default()).owned_by(owners.clone()));
         let names: Vec<&str> = trees.iter().flat_map(|(_, nodes)| nodes.iter().filter_map(|n| n.name.as_deref())).collect();
         assert!(names.contains(&"p-1 is a program: a press gives it words alone, never files.") && !names.iter().any(|n| n.starts_with("For p-1")), "{names:?}");
         window.close();

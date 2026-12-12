@@ -222,6 +222,12 @@ impl SearchField {
         self.field.is_focused(cx)
     }
 
+    /// Its inner text field, for an app's Edit menu (`Copy`, `Paste`,
+    /// `Select All`) while the search field holds the keyboard.
+    pub fn field(&self) -> &Child<TextField> {
+        &self.field
+    }
+
     /// Whether it's offering suggestions now (its list showing, which
     /// ↑ ↓ move in): else an app may take them (Passwords' list).
     pub fn suggesting(&self, cx: &WindowCx) -> bool {
@@ -841,7 +847,8 @@ impl IntoElement for FilterBar {
                 let font = style::ui_font(if filters { FontWeight::BOLD } else { FontWeight::NORMAL });
                 // (Its middle on the device grid, as a row beside it puts its own.)
                 let cy = style::snap_coord(g, pill.center().y);
-                let words = style::label_fit(g, pill.left() + px(m::TEXT_INSET), cy, style::Align::Left, shown.clone(), style::PLAIN_SIZE, font, ink, pill.size.width - px(m::TEXT_INSET + 15.0 + m::TIGHT));
+                let words =
+                    style::label_fit(g, pill.left() + px(m::TEXT_INSET), cy, style::Align::Left, shown.clone(), style::PLAIN_SIZE, font, ink, pill.size.width - px(m::TEXT_INSET + 15.0 + m::TIGHT));
                 // With the keyboard: its words underlined, as a menu field's are.
                 if s.focused {
                     crate::widgets::buttons::focus_underline(g, words, &p);

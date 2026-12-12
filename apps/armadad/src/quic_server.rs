@@ -242,7 +242,7 @@ async fn serve(endpoint: quinn::Endpoint, token: String, identity: UserIdentity,
                             return;
                         }
                         let app: Presenting = serde_json::from_str(said.trim()).unwrap_or_default();
-                        let header = Presenting { user: Some(ident.clone()), via: Some(PresenceVia::Quic), replaces: app.replaces, draws: app.draws };
+                        let header = Presenting { user: Some(ident.clone()), via: Some(PresenceVia::Quic), replaces: app.replaces, draws: app.draws, scoped_pty: app.scoped_pty };
                         let (Ok(mut daemon), Ok(json)) = (tokio::net::UnixStream::connect(&sock).await, serde_json::to_string(&header)) else {
                             let _ = send.finish();
                             return;
@@ -302,7 +302,10 @@ async fn serve(endpoint: quinn::Endpoint, token: String, identity: UserIdentity,
                                 let s = sock.clone();
                                 // (The level of the wire the app reads, passed on as it said it.)
                                 let wire = olo_armada_proto::wire_of(trimmed);
-                                tokio::task::spawn_blocking(move || unix_rpc_at(&s, &env, wire)).await.unwrap_or_else(|e| Err(e.to_string())).unwrap_or_else(|e| RpcReply::err(0, "daemon_unreachable", e))
+                                tokio::task::spawn_blocking(move || unix_rpc_at(&s, &env, wire))
+                                    .await
+                                    .unwrap_or_else(|e| Err(e.to_string()))
+                                    .unwrap_or_else(|e| RpcReply::err(0, "daemon_unreachable", e))
                             }
                             Err(e) => RpcReply::err(0, "invalid_json", e.to_string()),
                         };

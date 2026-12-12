@@ -57,11 +57,7 @@ fn flags_held_to(me: &StoredAgent, existing: Option<&StoredAgent>, cli: CliKind,
     if me.manifest.policy.full_permissions || !crate::harness::flags_name_a_mode(cli, flags) || existing.is_some_and(|e| e.manifest.flags == flags) {
         return Ok(());
     }
-    Err(refuse(format!(
-        "flags that name a permission mode ({}) are a person’s to give, or an agent’s with Full Permissions: `{}` has none",
-        flags.join(" "),
-        me.manifest.handle
-    )))
+    Err(refuse(format!("flags that name a permission mode ({}) are a person’s to give, or an agent’s with Full Permissions: `{}` has none", flags.join(" "), me.manifest.handle)))
 }
 
 /// The most messages two projects' leads send each other, both ways, before a person writes
@@ -221,8 +217,7 @@ impl ArmadaEngine {
         let Who::Agent(me) = who else { return true };
         let handle = &me.manifest.handle;
         me.manifest.tree_id == job.tree_id
-            && (self.tree_owner(&job.tree_id).as_deref() == Some(handle.as_str())
-                || job.requested_by.as_deref().is_some_and(|by| by == handle || self.is_below(&job.tree_id, by, handle)))
+            && (self.tree_owner(&job.tree_id).as_deref() == Some(handle.as_str()) || job.requested_by.as_deref().is_some_and(|by| by == handle || self.is_below(&job.tree_id, by, handle)))
     }
 
     /// Whether `who` may read what a hold of `owner`'s runs (`oa slot exec`, `oa lock exec`;
@@ -309,6 +304,7 @@ impl ArmadaEngine {
             if self.may_act_on(me, h) { Ok(()) } else { Err(refuse(format!("`{handle}` may set a reminder only on itself or an agent below it: send `{h}` a message instead"))) }
         };
         match req {
+            Request::ElevationPrepare { .. } | Request::ElevationFinish { .. } | Request::ElevationEnd { .. } => Err(("elevate_is_a_persons".into(), "Only a person can change an agent’s elevation.".into())),
             Request::DaemonStatus | Request::TempUsage | Request::WhoAmI { .. } | Request::SlotList | Request::LockList | Request::TreeList | Request::ScreenList | Request::PinKinds => Ok(()),
             // (Of itself alone: it names no agent, and is taken as the asker's.)
             Request::AgentHook { .. } | Request::AgentHookWait { .. } => Ok(()),
@@ -595,7 +591,7 @@ impl ArmadaEngine {
             | Request::PinFileRemove { tree_id, .. } => own(tree_id),
             // (Its lead every item; another agent what it sent: `files::request`.)
             Request::DeliveryList { tree_id } | Request::DeliveryRemove { tree_id, .. } => own(tree_id),
-            Request::ActivityList { tree_id, .. } | Request::ActivityMark { tree_id, .. } => own(tree_id),
+            Request::ActivityList { tree_id, .. } | Request::ActivityMark { tree_id, .. } | Request::ActivityDetail { tree_id, .. } => own(tree_id),
             Request::BoardGet { tree_id } | Request::BoardAdd { tree_id, .. } | Request::BoardRemove { tree_id, .. } | Request::BoardMove { tree_id, .. } => own(tree_id),
 
             Request::ScreenCreate { assign_agent, .. } => {
@@ -608,6 +604,10 @@ impl ArmadaEngine {
                 on(&whose)
             }
             Request::ScreenStop { screen_id } | Request::ScreenVaultList { screen_id } | Request::ScreenVaultFill { screen_id, .. } => self.screen_is_for(me, screen_id),
+            Request::ScreenGuardedVaultFill { screen_id, destination: olo_armada_proto::ScreenFillDestination::Find(_), .. } => self.screen_is_for(me, screen_id),
+            Request::ScreenFillTarget { .. } | Request::ScreenGuardedVaultFill { .. } | Request::ScreenGuardedPasteSecret { .. } => {
+                Err(refuse("an agent must name the field on its own screen and fill it from its project’s Vault"))
+            }
             Request::ScreenAssign { .. } => Err(refuse("a screen is its agent’s from when it starts: start one for the agent instead")),
             // (A reference is read with the account's own `op`, which reaches whatever the
             // account may: a person's to ask. An agent's screen is filled from its project's
@@ -645,11 +645,13 @@ impl ArmadaEngine {
             | Request::ProjectCreate { .. }
             | Request::ProjectEdit { .. }
             | Request::PathLimitsRemove
+            | Request::HostSyncRetry
             | Request::TempClean { .. }
             | Request::TreeAdopt { .. }
             | Request::SessionImport { .. }
             | Request::SessionUse { .. }
             | Request::SessionList { .. }
+            | Request::MessageHistory { .. }
             | Request::ProfileGet { .. }
             | Request::ProfileSave { .. }
             | Request::PresenceUpdate { .. }
@@ -705,9 +707,7 @@ impl ArmadaEngine {
         if !matches!(e.kind, EventKind::JobStarted | EventKind::JobFinished) {
             return;
         }
-        let job = serde_json::from_value::<JobRecord>(e.payload.clone())
-            .ok()
-            .or_else(|| e.payload.get("job_id").and_then(|v| v.as_str()).and_then(|id| self.db.get_job(id).ok().flatten()));
+        let job = serde_json::from_value::<JobRecord>(e.payload.clone()).ok().or_else(|| e.payload.get("job_id").and_then(|v| v.as_str()).and_then(|id| self.db.get_job(id).ok().flatten()));
         let Some(job) = job else {
             e.payload = serde_json::Value::Null;
             e.summary = "a job's event".into();
@@ -723,6 +723,35 @@ impl ArmadaEngine {
             _ => format!("job `{}` {}", seen.name, crate::jobs::how_it_ended(&seen)),
         };
         e.payload = serde_json::to_value(&seen).unwrap_or_default();
+    }
+
+    /// Whether agent `me` may read the screen tail and held message words of an unknown-screen
+    /// stall belonging to `handle` in its own tree: the tree's lead or an agent strictly above
+    /// `handle` alone, never the stalled agent itself or siblings.
+    fn may_read_unknown_screen_tail(&self, me: &StoredAgent, handle: Option<&str>) -> bool {
+        let tree = &me.manifest.tree_id;
+        let mine = me.manifest.handle.as_str();
+        self.tree_owner(tree).as_deref() == Some(mine) || handle.is_some_and(|h| self.is_below(tree, h, mine))
+    }
+
+    /// An unknown-screen stall event as agent `me` sees it: the screen's last lines (which
+    /// may show an account header or prompt context) and the held message's words are for the
+    /// stalled agent's lead (or a person) alone, never for siblings or other subagents.
+    fn unknown_screen_event_as_seen(&self, me: &StoredAgent, e: &mut olo_armada_proto::ArmadaEvent) {
+        if e.kind != olo_armada_proto::EventKind::DaemonNotice || e.payload.get("unknown_screen_hold").and_then(|v| v.as_bool()) != Some(true) {
+            return;
+        }
+        if !self.may_read_unknown_screen_tail(me, e.handle.as_deref()) {
+            let count = e.payload.get("messages_kept").and_then(|v| v.as_u64()).unwrap_or(1);
+            if let Some(map) = e.payload.as_object_mut() {
+                map.remove("screen_tail");
+                map.remove("first_words");
+            }
+            if let Some(handle) = e.handle.as_deref() {
+                let kept_said = if count == 1 { "1 message".to_owned() } else { format!("{count} messages") };
+                e.summary = format!("{handle}: {kept_said} kept behind an unknown screen");
+            }
+        }
     }
 
     /// What an agent is answered, narrowed to what it may see: its own tree alone, and no
@@ -777,6 +806,7 @@ impl ArmadaEngine {
             ResponseData::Events { events, .. } => {
                 for event in events {
                     self.job_event_as_seen(who, event);
+                    self.unknown_screen_event_as_seen(me, event);
                     if let Some(map) = event.payload.as_object_mut() {
                         map.remove("by_known");
                     }
@@ -818,6 +848,19 @@ impl ArmadaEngine {
                     item.known_by = None;
                     if let Some(answered) = item.answered_by.as_mut() {
                         answered.known_by = None;
+                    }
+                }
+            }
+            ResponseData::ActivityDetail(detail) => {
+                if let Some(olo_armada_proto::activity::DetailAnsweredBy::Person { known_by, .. }) = detail.answered_by.as_mut() {
+                    *known_by = None;
+                }
+                if let Some(stalled) = detail.unknown_screen.as_mut() {
+                    let handle = (!stalled.handle.is_empty()).then_some(stalled.handle.as_str());
+                    if !self.may_read_unknown_screen_tail(me, handle) {
+                        stalled.screen_tail.clear();
+                        stalled.screen_blank = false;
+                        stalled.first_words.clear();
                     }
                 }
             }

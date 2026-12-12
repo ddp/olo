@@ -149,15 +149,34 @@ impl Stop {
 /// What the output's terminal shows.
 enum Output {
     None,
-    Loading { job_id: String, stop: Stop },
+    Loading {
+        job_id: String,
+        stop: Stop,
+    },
     /// `wrote`: anything is shown (a job that ended having written nothing says so);
     /// `cut`: why the rest didn't come, where it stopped coming before the log's end.
-    Shown { job_id: String, from: u64, following: Option<Stop>, wrote: bool, cut: Option<String> },
-    Failed { job_id: String, why: String },
+    Shown {
+        job_id: String,
+        from: u64,
+        following: Option<Stop>,
+        wrote: bool,
+        cut: Option<String>,
+    },
+    Failed {
+        job_id: String,
+        why: String,
+    },
     /// Its terminal, live: attached on presence channel `present` through `conn`, its
     /// terminal's id once the host answered (what is typed is written there or nowhere);
     /// the job's name, for what the pane says.
-    Live { job_id: String, tree_id: String, name: String, present: u64, pty_id: Option<String>, conn: Arc<transport::ArmadaConn> },
+    Live {
+        job_id: String,
+        tree_id: String,
+        name: String,
+        present: u64,
+        pty_id: Option<String>,
+        conn: Arc<transport::ArmadaConn>,
+    },
 }
 
 impl Output {
@@ -176,7 +195,7 @@ impl Output {
             Output::Live { job_id, tree_id, present, conn, .. } => {
                 let (conn, tree_id, handle, present) = (conn.clone(), tree_id.clone(), olo_armada_proto::job_handle(job_id), *present);
                 olo_kit::app_kit::pool::run(move || {
-                    let _ = conn.call(Request::PtyDetach { tree_id, handle, present });
+                    let _ = conn.call(Request::PtyDetach { tree_id, handle, present, view_seq: None });
                 })
                 .detach();
             }
@@ -436,6 +455,21 @@ impl JobsPane {
         &self.list
     }
 
+    /// Put the keyboard in the Jobs view's search field (`Edit ▸ Find…`).
+    pub(crate) fn focus_search(&self, cx: &mut olo_kit::WindowCx) {
+        self.search.update(cx, |s, cx| s.focus(cx));
+    }
+
+    /// Whether the Jobs view's search field currently holds keyboard focus.
+    pub(crate) fn search_focused(&self, cx: &olo_kit::WindowCx) -> bool {
+        self.search.read(cx).is_focused(cx)
+    }
+
+    /// The Jobs view's `SearchField` child, for Edit ▸ Copy/Paste/Select All.
+    pub(crate) fn search_view(&self) -> &Child<SearchField> {
+        &self.search
+    }
+
     /// The rows of the slots' table selected (the app's slots, in their order): what a
     /// message from Status's bar is said to be about, with the job chosen.
     pub(crate) fn selected_slots(&self) -> Vec<usize> {
@@ -500,7 +534,7 @@ impl JobsPane {
         let (cols, rows) = self.output.read(cx).attach_grid();
         cx.work(
             move || {
-                let attach = match conn.call_reply(Request::PtyAttach { tree_id, handle, cols, rows, present: Some(present) }) {
+                let attach = match conn.call_reply(Request::PtyAttach { tree_id, handle, cols, rows, present: Some(present), view_seq: None }) {
                     Ok(reply) if reply.ok => match reply.data {
                         Some(ResponseData::PtyAttached { pty_id, snapshot, seq, .. }) => Attach::Snapshot { pty_id, seq, bytes: snapshot },
                         _ => Attach::Not(olo_kit::words::tr("The host didn’t show its terminal.").to_owned()),
@@ -596,7 +630,7 @@ pub(crate) fn status_said(status: JobStatus) -> (StatusMark, &'static str) {
     }
 }
 
-fn active(job: &JobRecord) -> bool {
+pub(crate) fn active(job: &JobRecord) -> bool {
     matches!(job.status, JobStatus::Running | JobStatus::Queued)
 }
 
@@ -690,7 +724,8 @@ fn set_column(title: &'static str) -> Column {
     let fixed = match title {
         "Asked By" => 92.0,
         "Started" => {
-            let widest = [olo_kit::tr!("{} min ago", 59), olo_kit::tr!("{} h ago", 23), olo_kit::tr!("{} d ago", 30), olo_kit::words::tr("just now").to_owned()].into_iter().map(width).fold(0.0, f32::max);
+            let widest =
+                [olo_kit::tr!("{} min ago", 59), olo_kit::tr!("{} h ago", 23), olo_kit::tr!("{} d ago", 30), olo_kit::words::tr("just now").to_owned()].into_iter().map(width).fold(0.0, f32::max);
             (2.0 * m::CELL_INSET + widest + 2.0).ceil().max(72.0)
         }
         "Took" => 64.0,
@@ -910,7 +945,7 @@ pub(crate) fn kept_terminal(kept: &[u8], grid: (u16, u16)) -> Option<(GhosttyTer
 }
 
 /// The log's first line read off `reader`: where what is sent begins, or why nothing is.
-fn first_line(reader: &mut BufReader<std::os::unix::net::UnixStream>) -> Result<u64, String> {
+pub(crate) fn first_line(reader: &mut BufReader<std::os::unix::net::UnixStream>) -> Result<u64, String> {
     let mut first = String::new();
     if reader.by_ref().take(1 << 20).read_line(&mut first).unwrap_or(0) == 0 {
         return Err(olo_kit::words::tr("The host closed the job’s log before saying anything.").to_owned());
@@ -1061,9 +1096,31 @@ fn save_log(conn: Arc<transport::ArmadaConn>, job_id: String, to: PathBuf, stop:
 }
 
 impl ArmadaApp {
+    /// How an ended job finished, in plain words (shared by the Jobs view and Activity's
+    /// preview pane): cancelled (with by whom), failed to start, end unknown, exit code or
+    /// signal. None while the job is still running or waiting.
+    pub(crate) fn job_ended_said(&self, job: &JobRecord) -> Option<String> {
+        if active(job) {
+            return None;
+        }
+        match (job.status, job.start_error.as_deref(), job.end_unknown.as_deref(), job.exit_code, job.signal) {
+            (JobStatus::Cancelled, ..) => Some(match (job.cancelled_by.as_deref().map(|by| self.asker_said(by)), job.started_at.is_some()) {
+                (Some(by), true) => olo_kit::tr!("cancelled by {}", by),
+                (Some(by), false) => olo_kit::tr!("cancelled by {} before it started", by),
+                (None, true) => olo_kit::words::tr("cancelled").to_owned(),
+                (None, false) => olo_kit::words::tr("cancelled before it started").to_owned(),
+            }),
+            (_, Some(why), ..) => Some(olo_kit::tr!("couldn’t start: {}", why)),
+            (_, _, Some(how), ..) => Some(how.to_owned()),
+            (_, _, _, Some(code), _) => Some(olo_kit::tr!("exit code {}", code)),
+            (_, _, _, _, Some(sig)) => Some(olo_kit::tr!("ended by signal {}", sig)),
+            _ => None,
+        }
+    }
+
     /// Who asked for a job, as the view says them: an agent by its handle, a person as
     /// People names them.
-    fn asker_said(&self, by: &str) -> String {
+    pub(crate) fn asker_said(&self, by: &str) -> String {
         match by.strip_prefix('@') {
             Some(handle) => self.people.named(handle, None).name.to_string(),
             None => by.to_owned(),
@@ -1483,7 +1540,11 @@ impl ArmadaApp {
                 pane.hold = Some((if lock { HoldKind::Lock } else { HoldKind::Slot }, name));
                 // (One thing shown beside the list: the slot or lock, the jobs and the other
                 // table's row selected no more.)
-                if lock { pane.slots.state_mut().selected.clear() } else { pane.locks.state_mut().selected.clear() }
+                if lock {
+                    pane.slots.state_mut().selected.clear()
+                } else {
+                    pane.locks.state_mut().selected.clear()
+                }
                 pane.list.state_mut().selected.clear();
                 (pane.chosen, pane.picked, pane.anchor, pane.cursor) = (None, Vec::new(), None, None);
                 if let Some(side) = &pane.side {
@@ -1746,7 +1807,12 @@ impl ArmadaApp {
         if self.jobs.is_empty() && self.jobs_pane.hold.is_none() {
             let holds = (!self.slots.is_empty() || !self.locks.is_empty()) && avail_h >= 420.0;
             let well_h = if holds { avail_h - 160.0 } else { avail_h };
-            let well = armada_empty_well_for("process", olo_kit::words::tr("No Jobs Yet"), olo_kit::words::tr("A job is a command the host runs for an agent or for you, which outlives a turn. Agents start them with oa job run."), well_h);
+            let well = armada_empty_well_for(
+                "process",
+                olo_kit::words::tr("No Jobs Yet"),
+                olo_kit::words::tr("A job is a command the host runs for an agent or for you, which outlives a turn. Agents start them with oa job run."),
+                well_h,
+            );
             let mut col = div().flex().flex_col().gap(px(m::STACK)).size_full().child(div().flex_1().min_h_0().w_full().child(well));
             if holds {
                 col = col.child(self.build_holds(cx, avail_w));
@@ -1759,13 +1825,12 @@ impl ArmadaApp {
                 let job = self.build_job(cx, avail_w - w - GUTTER, avail_h, false);
                 // (Its grip in the gutter's middle, the list's width still what it sizes: at the
                 // list's edge, "207 jobs" right-aligned on the heading was against it.)
-                let divider = div()
-                    .absolute()
-                    .top(px(0.0))
-                    .bottom(px(0.0))
-                    .left(px(((GUTTER - olo_kit::widgets::side_pane::GRIP) / 2.0).floor()))
-                    .w(px(0.0))
-                    .child(side_divider_within(&side, w, "Jobs List", cx.msg(Msg::Jobs(JobsMsg::PaneMoved))));
+                let divider = div().absolute().top(px(0.0)).bottom(px(0.0)).left(px(((GUTTER - olo_kit::widgets::side_pane::GRIP) / 2.0).floor())).w(px(0.0)).child(side_divider_within(
+                    &side,
+                    w,
+                    "Jobs List",
+                    cx.msg(Msg::Jobs(JobsMsg::PaneMoved)),
+                ));
                 div()
                     .relative()
                     .size_full()
@@ -2012,7 +2077,12 @@ impl ArmadaApp {
             // (A lock's name as wide as the widest, within a third; who holds it in the rest:
             // "dana’s command, not a job" was cut at 120 points beside a name of six letters.)
             let font = style::ui_font(FontWeight::NORMAL);
-            let names_w = self.locks.iter().map(|l| f32::from(style::text_width(l.name.clone(), style::PLAIN_SIZE, font.clone())).ceil() + 2.0 * m::CELL_INSET + 2.0).fold(48.0, f32::max).min((table_w / 3.0).floor().max(48.0));
+            let names_w = self
+                .locks
+                .iter()
+                .map(|l| f32::from(style::text_width(l.name.clone(), style::PLAIN_SIZE, font.clone())).ceil() + 2.0 * m::CELL_INSET + 2.0)
+                .fold(48.0, f32::max)
+                .min((table_w / 3.0).floor().max(48.0));
             let named = Column::new("Locks", names_w).fits_title();
             // (How many wait: a few digits, as wide as its title.)
             let (names_w, waiting) = (named.width, Column::new("Waiting", 48.0).right().fits_title());
@@ -2074,7 +2144,9 @@ impl ArmadaApp {
                 armada_empty_well_for(
                     "process",
                     olo_kit::words::tr("No Job Chosen"),
-                    olo_kit::words::tr("A job is a command the host runs for an agent or for you, which outlives a turn. Choose one to see how it went and what it wrote, or a slot or lock under the list to see who holds it."),
+                    olo_kit::words::tr(
+                        "A job is a command the host runs for an agent or for you, which outlives a turn. Choose one to see how it went and what it wrote, or a slot or lock under the list to see who holds it.",
+                    ),
                     avail_h,
                 )
             };
@@ -2139,7 +2211,7 @@ impl ArmadaApp {
             facts.push(("Command", olo_kit::words::tr("for the agent that asked for it, those above that agent, and the project’s lead").to_owned()));
         } else {
             facts.push(("Command", shell_words(&job.command)));
-            facts.push(("Folder", job.cwd.clone()));
+            facts.push(("Folder", crate::projects::shown_path(&job.cwd, self.host_home_ref()).into_owned()));
         }
         let holds = [job.slot_name.as_ref().map(|s| olo_kit::tr!("slot {}", s)), job.lock_name.as_ref().map(|l| olo_kit::tr!("lock {}", l))].into_iter().flatten().collect::<Vec<_>>();
         if !holds.is_empty() {
@@ -2163,20 +2235,7 @@ impl ArmadaApp {
         }
         // (Cancelled, by whom: the signal it was stopped by says less, and one cancelled as
         // it waited has none.)
-        let ended = match (job.status, job.start_error.as_deref(), job.end_unknown.as_deref(), job.exit_code, job.signal) {
-            (JobStatus::Cancelled, ..) => Some(match (job.cancelled_by.as_deref().map(|by| self.asker_said(by)), job.started_at.is_some()) {
-                (Some(by), true) => olo_kit::tr!("cancelled by {}", by),
-                (Some(by), false) => olo_kit::tr!("cancelled by {} before it started", by),
-                (None, true) => olo_kit::words::tr("cancelled").to_owned(),
-                (None, false) => olo_kit::words::tr("cancelled before it started").to_owned(),
-            }),
-            (_, Some(why), ..) => Some(olo_kit::tr!("couldn’t start: {}", why)),
-            (_, _, Some(how), ..) => Some(how.to_owned()),
-            (_, _, _, Some(code), _) => Some(olo_kit::tr!("exit code {}", code)),
-            (_, _, _, _, Some(sig)) => Some(olo_kit::tr!("ended by signal {}", sig)),
-            _ => None,
-        };
-        if let Some(ended) = ended.filter(|_| !active(&job)) {
+        if let Some(ended) = self.job_ended_said(&job) {
             facts.push(("Ended", ended));
         }
         // (Out of the list, by whom and when: Unarchive in its menu puts it back.)
@@ -2237,7 +2296,12 @@ impl ArmadaApp {
                 .gap(px(m::TIGHT))
                 .w_full()
                 .flex_shrink_0()
-                .child(div().flex_1().min_w_0().child(StringView::new(olo_kit::tr!("Saving the log as {}… {}", name, olo_kit::files::format_size(s.bytes))).small(true).beside(style::PLAIN_SIZE).height(m::LABEL_ROW)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(StringView::new(olo_kit::tr!("Saving the log as {}… {}", name, olo_kit::files::format_size(s.bytes))).small(true).beside(style::PLAIN_SIZE).height(m::LABEL_ROW)),
+                )
                 .child(Button::new("Stop Saving").small().on_click(cx.msg(Msg::Jobs(JobsMsg::StopSaving))))
         });
         // (A job waiting for its turn has written nothing: its well says so, rather than
@@ -2276,15 +2340,7 @@ impl ArmadaApp {
                 .min_h_0()
                 .w_full()
                 .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(m::SPACING))
-                        .w_full()
-                        .flex_shrink_0()
-                        .child(div().flex_1().min_w_0().child(Self::table_heading("Output", said)))
-                        .children(lock_btn),
+                    div().flex().flex_row().items_center().gap(px(m::SPACING)).w_full().flex_shrink_0().child(div().flex_1().min_w_0().child(Self::table_heading("Output", said))).children(lock_btn),
                 )
                 .child(div().flex_1().min_h_0().w_full().child(output)),
         );
@@ -2324,7 +2380,11 @@ impl ArmadaApp {
     /// holds it, as the daemon names them.
     fn build_hold(&mut self, cx: &mut Cx<Self>, top: Element, kind: HoldKind, name: &str, w: f32, avail_h: f32) -> Element {
         let hold = match kind {
-            HoldKind::Slot => self.slots.iter().find(|s| s.name == name).map(|s| (olo_kit::tr!("{} of {} in use", s.held_by.len(), s.capacity), s.holders.clone(), s.waiting.clone(), s.held_by.clone(), s.queued.clone())),
+            HoldKind::Slot => self
+                .slots
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| (olo_kit::tr!("{} of {} in use", s.held_by.len(), s.capacity), s.holders.clone(), s.waiting.clone(), s.held_by.clone(), s.queued.clone())),
             HoldKind::Lock => self.locks.iter().find(|l| l.name == name).map(|l| {
                 let said = if l.held_by.is_some() { olo_kit::words::tr("held") } else { olo_kit::words::tr("free") }.to_owned();
                 (said, l.holders.clone(), l.waiting.clone(), l.held_by.iter().cloned().collect(), l.queued.clone())
@@ -2333,7 +2393,14 @@ impl ArmadaApp {
         // (Gone from the host meanwhile: nothing chosen.)
         let Some((said, mut holders, mut waiting, held_by, queued)) = hold else {
             self.jobs_pane.hold = None;
-            return armada_empty_well_for("process", olo_kit::words::tr("No Job Chosen"), olo_kit::words::tr("A job is a command the host runs for an agent or for you, which outlives a turn. Choose one to see how it went and what it wrote, or a slot or lock under the list to see who holds it."), avail_h);
+            return armada_empty_well_for(
+                "process",
+                olo_kit::words::tr("No Job Chosen"),
+                olo_kit::words::tr(
+                    "A job is a command the host runs for an agent or for you, which outlives a turn. Choose one to see how it went and what it wrote, or a slot or lock under the list to see who holds it.",
+                ),
+                avail_h,
+            );
         };
         // (An older daemon names them alone: each once, as the list of holders it gives.)
         let older = holders.is_empty() && !held_by.is_empty();
@@ -2393,12 +2460,14 @@ impl ArmadaApp {
         let font = style::ui_font(FontWeight::NORMAL);
         let width = |t: String| f32::from(style::text_width(t, style::PLAIN_SIZE, font.clone())).ceil() + 2.0 * m::CELL_INSET + 2.0;
         let who_w = holders.iter().chain(waiting.iter()).map(|h| width(self.holder_line(h))).fold(96.0, f32::max).min((w / 2.0).floor().max(96.0));
-        let since_w = [olo_kit::tr!("{} min ago", 59), olo_kit::tr!("{} h ago", 23), olo_kit::tr!("{} d ago", 30), olo_kit::words::tr("just now").to_owned()].into_iter().map(width).fold(72.0, f32::max);
+        let since_w =
+            [olo_kit::tr!("{} min ago", 59), olo_kit::tr!("{} h ago", 23), olo_kit::tr!("{} d ago", 30), olo_kit::words::tr("just now").to_owned()].into_iter().map(width).fold(72.0, f32::max);
         let table_w = w - 4.0 - olo_kit::widgets::SCROLL_BAR;
         self.jobs_pane.hold_rows = holders;
         self.jobs_pane.wait_rows = waiting;
         let table = |this: &mut Self, cx: &mut Cx<Self>, waiters: bool| -> Element {
-            let (id, model, rows) = if waiters { ("hold-waiting", &this.jobs_pane.waiters, this.jobs_pane.wait_rows.len()) } else { ("hold-holders", &this.jobs_pane.holders, this.jobs_pane.hold_rows.len()) };
+            let (id, model, rows) =
+                if waiters { ("hold-waiting", &this.jobs_pane.waiters, this.jobs_pane.wait_rows.len()) } else { ("hold-holders", &this.jobs_pane.holders, this.jobs_pane.hold_rows.len()) };
             // (Who, then since when, as wide as their words; what each runs in the rest, cut,
             // whole in its tip. Short of room, since when gives way.)
             let since = Column::new("Since", since_w).fits_title();
@@ -2424,7 +2493,8 @@ impl ArmadaApp {
                         cell.text_with(g, command.clone(), font, quiet);
                         // (Its folder under it, in its tip.)
                         if let Some(cwd) = h.cwd.as_deref() {
-                            g.note_cut(format!("{command}\n{cwd}").into(), cell.bounds);
+                            let folder = crate::projects::shown_path(cwd, this.host_home_ref());
+                            g.note_cut(format!("{command}\n{folder}").into(), cell.bounds);
                         }
                     }
                     _ => match h.since {
@@ -2463,7 +2533,8 @@ impl ArmadaApp {
         }
         // (What an older daemon doesn't say, said: nothing in the tables stands for it.)
         if older {
-            col = col.child(StringView::new(olo_kit::words::tr("This host’s daemon names who holds it, not what each runs or since when: update Olo there for more.")).small(true).dim(true).wrap(true));
+            col =
+                col.child(StringView::new(olo_kit::words::tr("This host’s daemon names who holds it, not what each runs or since when: update Olo there for more.")).small(true).dim(true).wrap(true));
         }
         col.into_element()
     }
@@ -2479,9 +2550,7 @@ impl ArmadaApp {
                 let (a, b) = (&self.slots[*a], &self.slots[*b]);
                 let order = match column {
                     // (How full: the share held, then how many.)
-                    1 => (a.held_by.len() as u64 * u64::from(b.capacity.max(1)))
-                        .cmp(&(b.held_by.len() as u64 * u64::from(a.capacity.max(1))))
-                        .then(a.held_by.len().cmp(&b.held_by.len())),
+                    1 => (a.held_by.len() as u64 * u64::from(b.capacity.max(1))).cmp(&(b.held_by.len() as u64 * u64::from(a.capacity.max(1)))).then(a.held_by.len().cmp(&b.held_by.len())),
                     2 => a.queued.len().cmp(&b.queued.len()),
                     _ => std::cmp::Ordering::Equal,
                 }
@@ -2491,7 +2560,8 @@ impl ArmadaApp {
         }
         let mut locks: Vec<usize> = (0..self.locks.len()).collect();
         if let Some((column, up)) = self.jobs_pane.locks.state().sort {
-            let held: Vec<String> = self.locks.iter().map(|l| l.holders.first().map(|h| self.holder_line(h)).or_else(|| l.held_by.as_deref().map(|h| self.holder_said(h))).unwrap_or_default()).collect();
+            let held: Vec<String> =
+                self.locks.iter().map(|l| l.holders.first().map(|h| self.holder_line(h)).or_else(|| l.held_by.as_deref().map(|h| self.holder_said(h))).unwrap_or_default()).collect();
             locks.sort_by(|a, b| {
                 let order = match column {
                     // (Those held first, by who.)
@@ -2647,7 +2717,7 @@ fn fitting_facts(mut facts: Vec<(&'static str, String)>, w: f32, room: f32) -> (
 }
 
 /// A job's command as a shell would take it: each word that needs it quoted.
-fn shell_words(words: &[String]) -> String {
+pub(crate) fn shell_words(words: &[String]) -> String {
     words
         .iter()
         .map(|w| if !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./=:,+@%".contains(&b)) { w.clone() } else { format!("'{}'", w.replace('\'', "'\\''")) })
@@ -2681,12 +2751,16 @@ mod tests {
     /// the host could fill it, and a cut was the end.)
     #[test]
     fn a_jobs_log_comes_no_faster_than_the_view_takes_it() {
-        use super::{read_log, Stop, Took, KEPT_MOST, SLICE};
+        use super::{KEPT_MOST, SLICE, Stop, Took, read_log};
         use std::io::Write;
         use std::os::unix::net::UnixStream;
-        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
         use std::time::Duration;
-        let first = serde_json::json!({ "job": { "job_id": "j", "tree_id": "t", "name": "j", "command": ["yes"], "cwd": "/var/tmp", "status": "running", "created_at": 0 }, "from": 0 }).to_string() + "\n";
+        let first =
+            serde_json::json!({ "job": { "job_id": "j", "tree_id": "t", "name": "j", "command": ["yes"], "cwd": "/var/tmp", "status": "running", "created_at": 0 }, "from": 0 }).to_string() + "\n";
         let named = |took: &Took| match took {
             Took::Built(_, from, all, _, wrote) => format!("Built(from {from}, all {all}, wrote {wrote})"),
             Took::More(bytes) => format!("More({})", bytes.len()),

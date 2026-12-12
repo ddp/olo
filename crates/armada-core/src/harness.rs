@@ -84,8 +84,7 @@ pub const CODEX_NO_SANDBOX: &str = "danger-full-access";
 /// among its flags (`--dangerously-bypass-approvals-and-sandbox`, `--yolo`) sets it aside, as
 /// its start does.
 pub fn codex_sandbox_of(manifest: &AgentManifest) -> Option<String> {
-    let bypass = manifest.policy.full_permissions
-        || manifest.flags.iter().take_while(|f| *f != "--").any(|f| f == "--dangerously-bypass-approvals-and-sandbox" || f == "--yolo");
+    let bypass = manifest.policy.full_permissions || manifest.flags.iter().take_while(|f| *f != "--").any(|f| f == "--dangerously-bypass-approvals-and-sandbox" || f == "--yolo");
     if bypass { None } else { codex_sandbox_named(manifest) }
 }
 
@@ -112,10 +111,7 @@ pub fn codex_sandbox_named(manifest: &AgentManifest) -> Option<String> {
             "-s" | "--sandbox" => it.next().and_then(|v| named(v)),
             "--full-auto" | "--approve-for-me" => Some("workspace-write".to_owned()),
             "-c" | "--config" => it.next().and_then(|s| setting(s)),
-            _ => f
-                .strip_prefix("--sandbox=")
-                .and_then(named)
-                .or_else(|| f.strip_prefix("--config=").or_else(|| f.strip_prefix("-c").filter(|_| !f.starts_with("--"))).and_then(setting)),
+            _ => f.strip_prefix("--sandbox=").and_then(named).or_else(|| f.strip_prefix("--config=").or_else(|| f.strip_prefix("-c").filter(|_| !f.starts_with("--"))).and_then(setting)),
         };
         if said.is_some() {
             flags_say = said;
@@ -194,9 +190,10 @@ pub fn too_old_for_auto(cli: CliKind, screen: &str) -> Option<String> {
         CliKind::Antigravity => ("Antigravity", "--mode auto", &["unknown flag: --mode", "flag provided but not defined: -mode"], "agy update"),
         CliKind::Pi | CliKind::Command => return None,
     };
-    refused.iter().any(|r| screen.contains(r)).then(|| {
-        format!("{name} on this host is too old for its auto mode (`{flag}`), which agents start in: update it ({update}), then start the agent again; or start it with Full Permissions.")
-    })
+    refused
+        .iter()
+        .any(|r| screen.contains(r))
+        .then(|| format!("{name} on this host is too old for its auto mode (`{flag}`), which agents start in: update it ({update}), then start the agent again; or start it with Full Permissions."))
 }
 
 /// Build the launch command argv for an agent manifest.
@@ -642,7 +639,11 @@ pub enum CodexAccount {
 impl CodexAccount {
     /// The account's Codex `config.toml` in `codex_home`.
     pub fn of(codex_home: &Path) -> CodexAccount {
-        match std::fs::read_to_string(codex_home.join("config.toml")) {
+        Self::from_file(std::fs::read_to_string(codex_home.join("config.toml")))
+    }
+
+    fn from_file(contents: std::io::Result<String>) -> Self {
+        match contents {
             Ok(text) => text.parse::<toml::Table>().map_or(CodexAccount::Unreadable("couldn’t be read as TOML"), CodexAccount::Read),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => CodexAccount::NoFile,
             Err(_) => CodexAccount::Unreadable("couldn’t be read"),
@@ -655,6 +656,57 @@ impl CodexAccount {
             _ => None,
         }
     }
+}
+
+/// A custom keymap can bind `2` to Accept before the picker sees the digit.
+pub(crate) fn codex_has_default_picker_keys(manifest: &AgentManifest, codex_home: &Path, account: Option<&CodexAccount>) -> bool {
+    codex_picker_keys_in(manifest, codex_home, account, Path::new("/etc/codex/config.toml"), |p| std::fs::read_to_string(p))
+}
+
+fn codex_picker_keys_in(manifest: &AgentManifest, codex_home: &Path, account: Option<&CodexAccount>, system_config: &Path, mut read_config: impl FnMut(&Path) -> std::io::Result<String>) -> bool {
+    fn rebinds(table: &toml::Table) -> bool {
+        table.get("tui").is_some_and(|tui| tui.get("keymap").is_some())
+            || table.contains_key("project_root_markers")
+            || table.get("profiles").and_then(toml::Value::as_table).is_some_and(|profiles| profiles.values().filter_map(toml::Value::as_table).any(rebinds))
+    }
+    let loaded;
+    let account = match account {
+        Some(account) => account,
+        None => {
+            loaded = CodexAccount::from_file(read_config(&codex_home.join("config.toml")));
+            &loaded
+        }
+    };
+    let mut file_allows = |path: &Path| match read_config(path) {
+        Ok(text) => text.parse::<toml::Table>().is_ok_and(|table| !rebinds(&table)),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    };
+
+    let profile_keys_are_default = codex_profile_name(&manifest.flags, account.table())
+        .is_none_or(|name| name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) && file_allows(&codex_home.join(format!("{name}.config.toml"))));
+    if matches!(account, CodexAccount::Unreadable(_))
+        || account.table().is_some_and(rebinds)
+        || !profile_keys_are_default
+        || codex_own_keys(&manifest.flags).iter().any(|key| key.starts_with("profiles") || key.starts_with("tui") || key == "project_root_markers")
+        || manifest
+            .flags
+            .iter()
+            .take_while(|flag| *flag != "--")
+            .any(|flag| flag.starts_with("-C") || flag == "--cd" || flag.starts_with("--cd=") || flag == "--remote" || flag.starts_with("--remote="))
+        || !file_allows(system_config)
+    {
+        return false;
+    }
+    // Codex loads project settings from its nearest project root through its cwd.
+    let cwd = Path::new(&manifest.cwd);
+    let root = cwd
+        .ancestors()
+        .find(|dir| {
+            let git = dir.join(".git");
+            git.is_file() || git.join("HEAD").is_file()
+        })
+        .unwrap_or(cwd);
+    cwd.ancestors().take_while(|dir| dir.starts_with(root)).all(|dir| file_allows(&dir.join(".codex/config.toml")))
 }
 
 /// Codex's own approval policy where nothing says otherwise, outside its auto mode.
@@ -709,13 +761,16 @@ pub fn codex_permissions(manifest: &AgentManifest, account: &CodexAccount) -> Op
     // here is passed beside them.)
     let auto = auto_mode(manifest).is_some();
     let stands = codex_sandbox_of(manifest);
-    Some((CodexPermissions {
-        sandbox: (!auto).then(|| stands.clone().unwrap_or_else(|| CODEX_NO_SANDBOX.to_owned()).into()),
-        approval: (!auto).then(|| given(&["approval_policy"], CODEX_DEFAULT_APPROVAL.into())),
-        network_access: stands.is_some().then(|| given(&["sandbox_workspace_write", "network_access"], false.into())),
-        writable_roots: stands.is_some().then(|| given(&["sandbox_workspace_write", "writable_roots"], toml::Value::Array(Vec::new()))),
-        ignore_default_excludes: given(&["shell_environment_policy", "ignore_default_excludes"], false.into()),
-    }, why))
+    Some((
+        CodexPermissions {
+            sandbox: (!auto).then(|| stands.clone().unwrap_or_else(|| CODEX_NO_SANDBOX.to_owned()).into()),
+            approval: (!auto).then(|| given(&["approval_policy"], CODEX_DEFAULT_APPROVAL.into())),
+            network_access: stands.is_some().then(|| given(&["sandbox_workspace_write", "network_access"], false.into())),
+            writable_roots: stands.is_some().then(|| given(&["sandbox_workspace_write", "writable_roots"], toml::Value::Array(Vec::new()))),
+            ignore_default_excludes: given(&["shell_environment_policy", "ignore_default_excludes"], false.into()),
+        },
+        why,
+    ))
 }
 
 /// The names of the account's own MCP servers, in its Codex `config.toml`.
@@ -822,11 +877,7 @@ fn codex_own_keys(flags: &[String]) -> Vec<String> {
         if f == "--" {
             break;
         }
-        let setting = if f == "-c" || f == "--config" {
-            it.next().map(String::as_str)
-        } else {
-            f.strip_prefix("--config=").or_else(|| f.strip_prefix("-c").filter(|_| !f.starts_with("--")))
-        };
+        let setting = if f == "-c" || f == "--config" { it.next().map(String::as_str) } else { f.strip_prefix("--config=").or_else(|| f.strip_prefix("-c").filter(|_| !f.starts_with("--"))) };
         if let Some((key, _)) = setting.and_then(|s| s.split_once('=')) {
             keys.push(key.trim().to_owned());
         }
@@ -1696,7 +1747,11 @@ pub fn named_key_bytes(key: &str) -> Result<Vec<u8>, String> {
         "ctrl-w" => vec![0x17],
         "ctrl-z" => vec![0x1a],
         _ if trimmed.len() == 1 && trimmed.is_ascii() => trimmed.as_bytes().to_vec(),
-        _ => return Err(format!("unsupported key name `{trimmed}` (use enter, esc, tab, up/down/left/right, shift-left, ctrl-c, a key with ctrl-, shift- or alt- before it such as ctrl-enter, or single ASCII char)")),
+        _ => {
+            return Err(format!(
+                "unsupported key name `{trimmed}` (use enter, esc, tab, up/down/left/right, shift-left, ctrl-c, a key with ctrl-, shift- or alt- before it such as ctrl-enter, or single ASCII char)"
+            ));
+        }
     };
     Ok(bytes)
 }
@@ -1750,8 +1805,8 @@ const COMPACTED_LINES: usize = 20;
 /// Code 2.1.339 writes "∷ Conversation compacted (ctrl+o to see the summary)", and
 /// "⎿  Compacted (ctrl+o …)" under the `/compact` that asked: neither was read, so its
 /// reminders were never given again, 2026-12-08.)
-fn shows_compaction(text: &str) -> bool {
-    text.lines().rev().filter(|l| !l.trim().is_empty()).take(COMPACTED_LINES).any(|l| {
+fn shows_compaction(lines: &[&str]) -> bool {
+    lines.iter().rev().filter(|l| !l.trim().is_empty()).take(COMPACTED_LINES).any(|l| {
         let raw = l.trim();
         let t = raw.trim_start_matches(['✻', '✓', '•', 'ℹ', '⚡', '∷', ' ']).to_ascii_lowercase();
         t.starts_with("conversation compacted")
@@ -1766,12 +1821,16 @@ fn shows_compaction(text: &str) -> bool {
 /// Classify live terminal screen text into a rich typed [`AgentState`], plus whether
 /// a harness compaction status line was just observed on screen.
 pub fn classify_screen(cli: CliKind, screen_text: &str, prev_state: &AgentState) -> (AgentState, bool) {
-    let all_lines: Vec<&str> = screen_text.lines().collect();
+    if cli == CliKind::Codex && olo_agent_screen::codex_rate_limit_switch(screen_text).is_some() {
+        return (AgentState::Working, false);
+    }
+    let agent = screen_agent(cli);
+    let all_lines = agent.map_or_else(|| screen_text.lines().collect(), |kind| olo_agent_screen::foreground_rows(kind, screen_text));
     let tail_start = all_lines.len().saturating_sub(10);
 
     // (A harness's own line that it compacted, never prose; never a command's: what a
     // command shows is its program's, and any program may print those words.)
-    let compacted = cli != CliKind::Command && shows_compaction(screen_text);
+    let compacted = cli != CliKind::Command && shows_compaction(&all_lines);
 
     // Error states strictly scoped to harness error/status lines (bottom 10 lines or explicit error prefixes)
     // so builder output or log greps 25 rows up NEVER trip false Quota/Capacity/Auth states!
@@ -1919,25 +1978,14 @@ pub fn classify_screen(cli: CliKind, screen_text: &str, prev_state: &AgentState)
         );
     }
 
-    // (Codex's four screens that are a person's: a conversation its shared server still
-    // holds; its review of new or changed hooks; its Command Center, whose list has the
-    // keyboard; and its offer, at the account's rate limits, to switch the conversation's
-    // model. Each a question in its own words, `dialog` naming it: no agent's key reaches
-    // it, nothing is typed into it, and nothing answers it by itself. Seen, 0.174.)
+    // Codex's shared-server lock, hook review and Command Center all require a
+    // person at the terminal. Each question identifies the screen in `dialog`.
     if cli == CliKind::Codex {
         let named = olo_agent_screen::codex_open_elsewhere(screen_text)
             .map(|said| (olo_armada_proto::CODEX_OPEN_ELSEWHERE_DIALOG, format!("Codex says: “{said}” Its conversation is still held by Codex’s shared background server from a run before. A person presses R in its terminal once that has let it go; an agent may stop it (`oa stop`), never answer it.")))
             .or_else(|| {
                 olo_agent_screen::codex_hooks_review(screen_text).map(|said| {
                     (olo_armada_proto::CODEX_HOOKS_REVIEW_DIALOG, format!("Codex says: “{said}” Trusting them is kept in the account’s Codex settings: a person answers it in its terminal; an agent may stop it (`oa stop`), never answer it."))
-                })
-            })
-            .or_else(|| {
-                olo_agent_screen::codex_rate_limit_switch(screen_text).map(|said| {
-                    (
-                        olo_armada_proto::CODEX_RATE_LIMIT_SWITCH_DIALOG,
-                        format!("Codex says: “{said}” Its account is at its usage limit, and Codex offers to run this conversation on another model; keeping the current model for good is kept in the account’s Codex settings. A person answers it in its terminal; an agent may stop it (`oa stop`), never answer it."),
-                    )
                 })
             })
             .or_else(|| {
@@ -1964,7 +2012,7 @@ pub fn classify_screen(cli: CliKind, screen_text: &str, prev_state: &AgentState)
     // a person's draft under it, for one. Pi's alone, which the shared reader doesn't
     // know, is read by the old chrome, its choices only those it shows.
     let read = match screen_agent(cli) {
-        Some(agent) => olo_agent_screen::parse_folder_trust(screen_text)
+        Some(agent) => olo_agent_screen::parse_folder_trust_for(agent, screen_text)
             .map(|trust| trust_box(&trust, screen_text))
             .or_else(|| olo_agent_screen::parse_approval(agent, screen_text).map(|asked| approval_box(&asked, screen_text))),
         None => extract_approval_box(screen_text),
@@ -1978,7 +2026,7 @@ pub fn classify_screen(cli: CliKind, screen_text: &str, prev_state: &AgentState)
             && prev.tool.as_deref() == Some(TRUST_TOOL)
             && approval.command.is_none()
             && prev.command.is_some()
-            && choices_shown(prev, screen_text).is_some()
+            && choices_shown_in(prev, &all_lines).is_some()
         {
             return (AgentState::WaitingApproval(prev.clone()), compacted);
         }
@@ -2009,7 +2057,7 @@ pub fn classify_screen(cli: CliKind, screen_text: &str, prev_state: &AgentState)
     // choices, and a later one is never taken for an earlier.)
     if let AgentState::WaitingApproval(prev) = prev_state
         && prev.tool.as_deref() == Some(TRUST_TOOL)
-        && (choices_shown(prev, screen_text).is_some() || stands_in_part(&prev.choices.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), screen_text))
+        && (choices_shown_in(prev, &all_lines).is_some() || stands_in_part(&prev.choices.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), &all_lines.join("\n")))
     {
         return (AgentState::WaitingApproval(prev.clone()), compacted);
     }
@@ -2026,14 +2074,15 @@ pub fn classify_screen(cli: CliKind, screen_text: &str, prev_state: &AgentState)
                 };
                 // (Its answers as it shows them; where it shows none that can be read, it
                 // says so, and where to answer: never answers made up for it.)
-                let options = extract_numbered_options(screen_text);
+                let foreground = all_lines.join("\n");
+                let options = extract_numbered_options(&foreground);
                 let prompt = if options.is_empty() {
                     format!(
                         "{} is asking something with no answers to choose from: a person answers in its terminal; an agent reads its screen with `oa read TREE HANDLE` and answers with `oa answer`",
                         agent_kind.name()
                     )
                 } else {
-                    tail_summary(screen_text, 8)
+                    tail_summary(&foreground, 8)
                 };
                 (AgentState::WaitingQuestion(QuestionBox { question_id: qid, prompt, options, queued: false, raised_at: now_ms(), dialog: None }), compacted)
             }
@@ -2310,13 +2359,15 @@ pub fn approval_box(asked: &olo_agent_screen::ApprovalPrompt, screen: &str) -> A
 /// dialog at the top of a tall terminal (Claude Code's first screen) has blank rows under
 /// it, and its choices were "no longer on its screen" (2026-12-08).
 pub fn choices_shown(box_: &ApprovalBox, screen: &str) -> Option<usize> {
+    choices_shown_in(box_, &screen.lines().collect::<Vec<_>>())
+}
+
+pub(crate) fn choices_shown_in(box_: &ApprovalBox, lines: &[&str]) -> Option<usize> {
     if box_.choices.is_empty() {
         return None;
     }
-    let mut lines: Vec<&str> = screen.lines().collect();
-    while lines.last().is_some_and(|l| l.trim().is_empty()) {
-        lines.pop();
-    }
+    let end = lines.iter().rposition(|l| !l.trim().is_empty())? + 1;
+    let lines = &lines[..end];
     let foot = &lines[lines.len().saturating_sub(box_.choices.len() * 3 + 8)..];
     let mut from = 0;
     let mut marked = Vec::new();
@@ -2578,6 +2629,42 @@ pub(crate) fn collect_files_with_ext(root: &Path, ext: &str) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn codex_faster_model_guard_opens_only_its_config() {
+        let id = new_id();
+        let dir = crate::engine::tests::TestDir(std::env::temp_dir().join(format!("codex-keys-{}", &id[id.len() - 8..])));
+        let home = dir.join("dana");
+        let cwd = home.join("projects/studio");
+        let local = cwd.join(".codex/config.toml");
+        let fallback = home.join(".codex");
+        let explicit = dir.join("codex");
+        let system = dir.join("etc/codex/config.toml");
+        let write = |path: &Path, text| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write(&system, "");
+        write(&local, "");
+        write(&fallback.join("config.toml"), "model = \"test\"");
+        write(&explicit.join("config.toml"), "model = \"test\"");
+        let mut manifest = AgentManifest::minimal("site", "builder", CliKind::Codex, cwd.to_string_lossy());
+        for codex_home in [&fallback, &explicit] {
+            if codex_home == &explicit {
+                manifest.env.insert("CODEX_HOME".into(), explicit.to_string_lossy().into_owned());
+                write(&fallback.join("config.toml"), "[tui.keymap.list]\naccept = [\"2\"]\n");
+            }
+            let store = Store::of(&home, &manifest.cwd, &manifest.env, &dir.join("reads"));
+            assert_eq!(&store.codex, codex_home);
+            let mut opened = Vec::new();
+            assert!(codex_picker_keys_in(&manifest, &store.codex, None, &system, |path| {
+                assert!(path.starts_with(dir.as_path()), "attempted to open {}", path.display());
+                opened.push(path.to_owned());
+                fs::read_to_string(path)
+            }));
+            assert_eq!(opened, [codex_home.join("config.toml"), system.clone(), local.clone()]);
+        }
+    }
+
     /// Every agent starts in its harness's auto mode, so that what the harness flags is refused
     /// or put to its lead (Ben, 2026-12-08), save where a person chose otherwise: Full
     /// Permissions, or a mode the manifest's own flags (or Codex's sandbox) name, which stands as
@@ -2796,7 +2883,6 @@ mod tests {
                 assert!(!argv.contains(&"-s".to_owned()), "Codex full_permissions must not also pass -s sandbox");
             }
         }
-
     }
 
     /// Pi's box, read by Pi's own reader from its last 28 rows (the shared reader doesn't know
@@ -2809,7 +2895,9 @@ mod tests {
     #[test]
     fn pis_box_choices_are_the_numbers_it_shows_and_one_read_short_or_under_a_list_is_unread() {
         let codex_box = |command: &str| {
-            format!("  Would you like to run the following command?\n\n  $ {command}\n\n› 1. Yes, proceed (y)\n  2. Yes, and don't ask again for commands that start with `{command}` (p)\n  3. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel")
+            format!(
+                "  Would you like to run the following command?\n\n  $ {command}\n\n› 1. Yes, proceed (y)\n  2. Yes, and don't ask again for commands that start with `{command}` (p)\n  3. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel"
+            )
         };
         let read = |screen: &str| match classify_screen(CliKind::Pi, screen, &AgentState::Working).0 {
             AgentState::WaitingApproval(b) => b,
@@ -2881,7 +2969,6 @@ mod tests {
         let output = r#"{"type":"user","message":{"role":"user","content":"<local-command-stdout>Total cost: $0.01</local-command-stdout>"}}"#;
         fs::write(&transcript, format!("{answer}\n{command}\n{output}\n")).unwrap();
         assert!(extract_last_assistant_message_detail(Some(&transcript), "❯ ").unwrap().is_final_turn, "a slash command taken for a turn under way");
-
     }
 
     /// Claude Code's first start, its folder to trust, as it really draws it: a box of its
@@ -2962,9 +3049,8 @@ mod tests {
         let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../agent-screen/tests/fixtures/");
         let read = |name: &str| fs::read_to_string(format!("{fixtures}{name}")).unwrap();
         let draft = "if it says quota exceeded or 503 Service Unavailable, please run /login";
-        let notice = |state: &AgentState| {
-            matches!(state, AgentState::AuthExpired { .. } | AgentState::ContentFiltered { .. } | AgentState::ProviderCapacity { .. } | AgentState::QuotaExhausted { .. })
-        };
+        let notice =
+            |state: &AgentState| matches!(state, AgentState::AuthExpired { .. } | AgentState::ContentFiltered { .. } | AgentState::ProviderCapacity { .. } | AgentState::QuotaExhausted { .. });
         let same = |cli: CliKind, empty: &str, typed: &str| {
             assert_ne!(empty, typed, "{cli:?}: the draft wasn't put in its field");
             let (was, _) = classify_screen(cli, empty, &AgentState::Idle);
@@ -2979,7 +3065,8 @@ mod tests {
         let rows: Vec<&str> = claude.lines().collect();
         let upper = rows.iter().rposition(|l| l.trim_start().starts_with('❯')).unwrap() - 1;
         let width = rows[upper].chars().count() - 2;
-        let boxed = |said: &str| format!("{}\n╭{}╮\n│ > {said}{}│\n╰{}╯\n  ? for shortcuts\n", rows[..upper].join("\n"), "─".repeat(width), " ".repeat(width - 3 - said.chars().count()), "─".repeat(width));
+        let boxed =
+            |said: &str| format!("{}\n╭{}╮\n│ > {said}{}│\n╰{}╯\n  ? for shortcuts\n", rows[..upper].join("\n"), "─".repeat(width), " ".repeat(width - 3 - said.chars().count()), "─".repeat(width));
         same(CliKind::Claude, &boxed(""), &boxed(draft));
         let codex = read("codex-0.174.0-at-prompt.txt");
         same(CliKind::Codex, &codex, &codex.replacen("› Ask Codex to do anything", &format!("› {draft}"), 1));
@@ -3145,7 +3232,7 @@ mod tests {
 
     /// Codex 0.174 out of quota, as its screens were seen on the mock: its last message,
     /// read with its curly apostrophe, the time it names given in this host's zone; and its
-    /// four screens that are a person's each a question named so, in its own words, never
+    /// screens that are a person's each a question named so, in its own words, never
     /// quota or an ordinary question.
     #[test]
     fn codex_0174_quota_and_its_persons_screens_are_read_as_codex_shows_them() {
@@ -3169,7 +3256,6 @@ mod tests {
             ("hooks-review", olo_armada_proto::CODEX_HOOKS_REVIEW_DIALOG, "5 hooks are new or changed"),
             ("hooks-review-page", olo_armada_proto::CODEX_HOOKS_REVIEW_DIALOG, "5 hooks need review before they can run"),
             ("command-center", olo_armada_proto::CODEX_COMMAND_CENTER_DIALOG, "Command Center"),
-            ("rate-limit-switch", olo_armada_proto::CODEX_RATE_LIMIT_SWITCH_DIALOG, "You’ve hit your usage limit. Try again later. Approaching rate limits Switch to gpt-6-luna for lower credit usage?"),
         ] {
             let (state, _) = classify_screen(CliKind::Codex, &fixture(name), &AgentState::Idle);
             let AgentState::WaitingQuestion(q) = &state else { panic!("{name}: {state:?}") };
@@ -3215,8 +3301,13 @@ mod tests {
         assert_eq!(claude_resets_at("You've hit your weekly limit · resets Dec 14, 12am (UTC)", at(2026, 12, 15, 9, 0, "UTC").unwrap()), at(2026, 12, 14, 0, 0, "UTC"), "passed, read as next year's");
         assert_eq!(claude_resets_at("You've hit your weekly limit · resets Jan 2, 3:30pm (UTC)", dec8), at(2027, 1, 2, 15, 30, "UTC"));
         assert_eq!(claude_resets_at("You've hit your 5-hour limit · resets 9pm (Europe/London)", dec8), at(2026, 12, 8, 21, 0, "Europe/London"));
-        assert_eq!(claude_resets_at("You've hit your 5-hour limit · resets 5pm (America/Los_Angeles)", at(2026, 12, 9, 1, 30, "UTC").unwrap()), at(2026, 12, 8, 17, 0, "America/Los_Angeles"), "passed an hour ago");
-        for words in ["… · resets Dec 14, 12am (../../etc/passwd)", "… · resets Dec 14, 12am (/etc/localtime)", "… · resets Dec 14, 12am (Mars/Base)", "… · resets soon", "… · resets 13pm (UTC)"] {
+        assert_eq!(
+            claude_resets_at("You've hit your 5-hour limit · resets 5pm (America/Los_Angeles)", at(2026, 12, 9, 1, 30, "UTC").unwrap()),
+            at(2026, 12, 8, 17, 0, "America/Los_Angeles"),
+            "passed an hour ago"
+        );
+        for words in ["… · resets Dec 14, 12am (../../etc/passwd)", "… · resets Dec 14, 12am (/etc/localtime)", "… · resets Dec 14, 12am (Mars/Base)", "… · resets soon", "… · resets 13pm (UTC)"]
+        {
             assert_eq!(claude_resets_at(words, dec8), None, "{words}");
         }
     }
@@ -3401,7 +3492,14 @@ mod tests {
             unreachable!()
         };
 
-        add(&format!("{}{}{}{}{}", codex("task_started", "h1", None), codex("task_complete", "h1", Some("old")), said_and_done(1000).repeat(64), codex("task_started", "h2", None), codex("task_complete", "h2", Some("last before"))));
+        add(&format!(
+            "{}{}{}{}{}",
+            codex("task_started", "h1", None),
+            codex("task_complete", "h1", Some("old")),
+            said_and_done(1000).repeat(64),
+            codex("task_started", "h2", None),
+            codex("task_complete", "h2", Some("last before"))
+        ));
         let mut record = TurnRecord::of(CliKind::Codex, rollout.clone()).unwrap();
         record.look_bytes = look;
         assert!(record.read_on() <= look);

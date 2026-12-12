@@ -68,8 +68,8 @@ impl Daemon {
     /// [`Self::start`], its state folder `state` and its runtime folder `runtime` where given
     /// (each made, private, if it isn't there).
     fn start_in(name: &str, open_state: bool, state: Option<PathBuf>, runtime: Option<PathBuf>) -> Daemon {
-        use std::os::unix::fs::PermissionsExt as _;
         use std::os::unix::fs::DirBuilderExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
         let dir = test_dir::TestDir::new(&format!("whose-{name}"));
         let home = dir.join("home");
         let state = state.unwrap_or_else(|| home.join(".local/state/olo-armada"));
@@ -231,11 +231,7 @@ fn each_socket_answers_only_its_own() {
     // A person's terminal, a round each time too: the people's socket, its environment
     // cleared; and its own SSH agent (no desktop is there to ask: it lists none).
     let term_round = |r: u32| {
-        format!(
-            "while [ ! -e {d}/go-{r} ]; do sleep 0.1; done; {}; ssh-add -l > {d}/term-keys-own-{r} 2>&1; echo \"exit=$?\" >> {d}/term-keys-own-{r}",
-            cleared(&format!("term-{r}")),
-            d = d.display()
-        )
+        format!("while [ ! -e {d}/go-{r} ]; do sleep 0.1; done; {}; ssh-add -l > {d}/term-keys-own-{r} 2>&1; echo \"exit=$?\" >> {d}/term-keys-own-{r}", cleared(&format!("term-{r}")), d = d.display())
     };
     daemon.run("term", &format!("echo \"$SSH_AUTH_SOCK\" > {d}/term.keys; {}; {}; sleep 600", term_round(1), term_round(2), d = d.display()), true);
 
@@ -686,7 +682,13 @@ fn a_runs_sockets_made_again_answer_it_alone_and_nothing_put_in_their_place() {
     assert!(theirs.accept().is_err(), "a run's oa was given to another process's socket");
 
     // (Told as events of a's: made again three times, the last two replacing what was there.)
-    let out = Command::new(d.join("bin/oa")).args(["watch", "t", "--since", "0", "--timeout", "1", "--limit", "1000", "--json"]).env_clear().env("HOME", &daemon.home).env("PATH", "/usr/bin:/bin").output().unwrap();
+    let out = Command::new(d.join("bin/oa"))
+        .args(["watch", "t", "--since", "0", "--timeout", "1", "--limit", "1000", "--json"])
+        .env_clear()
+        .env("HOME", &daemon.home)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
     let said = String::from_utf8_lossy(&out.stdout).replace([' ', '\n'], "");
     assert_eq!(said.matches("\"sockets_remade\"").count(), 3, "{said}");
     assert_eq!(said.matches("\"replaced\":true").count(), 2, "{said}");
@@ -769,16 +771,14 @@ fn a_screen_whose_sockets_dont_fit_isnt_opened_and_its_agent_runs_on() {
         m.policy.max_screens = 1;
         let made = daemon.ask(Request::AgentUpsert { manifest: m, start_now: true }).expect("the daemon answers");
         assert!(made.ok, "{len}: {:?}", made.error);
-        let asked = daemon
-            .ask(Request::ScreenCreate { name: "s".into(), width: 800, height: 600, assign_agent: Some("t/a".into()), initial_command: None })
-            .expect("the daemon answers");
+        let asked = daemon.ask(Request::ScreenCreate { name: "s".into(), width: 800, height: 600, assign_agent: Some("t/a".into()), initial_command: None }).expect("the daemon answers");
         let said = format!("{:?}", asked.error);
         let refused = said.contains("the screen `s` can't be opened: the longest of its sockets would be");
         assert_eq!(refused, !fits, "a folder of {len} bytes: {said}");
         if !fits {
             assert!(said.contains("Its agent runs on") && said.contains("OLO_ARMADA_STATE_DIR") && said.contains("XDG_RUNTIME_DIR"), "{said}");
         }
-        let got = daemon.ask(Request::AgentList { tree_id: Some("t".into()), tag: None }).and_then(|r| r.data);
+        let got = daemon.ask(Request::AgentList { tree_id: Some("t".into()), tag: None, include_screens: false }).and_then(|r| r.data);
         assert!(
             matches!(&got, Some(olo_armada_proto::ResponseData::Agents(agents)) if agents.iter().any(|a| a.handle == "a" && a.state.is_live())),
             "a folder of {len} bytes: its agent isn't running on: {got:?}"

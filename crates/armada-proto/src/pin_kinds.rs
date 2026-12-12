@@ -163,6 +163,12 @@ impl Kind {
         said(&self.file(self.shape_json, "shape.json")["about"])
     }
 
+    /// What its presses are and how to answer each (its `shape.json`'s `pressed`): none
+    /// for a kind that isn't pressed.
+    pub fn pressed(&self) -> Option<String> {
+        self.file(self.shape_json, "shape.json").get("pressed").map(said).filter(|p| !p.is_empty())
+    }
+
     /// The shape its data must have, in the language above.
     pub fn shape(&self) -> Value {
         self.file(self.shape_json, "shape.json")["data"].clone()
@@ -231,7 +237,18 @@ fn is_time(value: &Value) -> bool {
         Value::String(text) => {
             let b = text.trim().as_bytes();
             let digits = |r: std::ops::Range<usize>| b.get(r).is_some_and(|s| s.iter().all(u8::is_ascii_digit));
-            b.len() >= 19 && digits(0..4) && b[4] == b'-' && digits(5..7) && b[7] == b'-' && digits(8..10) && b[10] == b'T' && digits(11..13) && b[13] == b':' && digits(14..16) && b[16] == b':' && digits(17..19)
+            b.len() >= 19
+                && digits(0..4)
+                && b[4] == b'-'
+                && digits(5..7)
+                && b[7] == b'-'
+                && digits(8..10)
+                && b[10] == b'T'
+                && digits(11..13)
+                && b[13] == b':'
+                && digits(14..16)
+                && b[16] == b':'
+                && digits(17..19)
         }
         _ => false,
     }
@@ -631,13 +648,15 @@ mod tests {
     /// following the data's order.)
     #[test]
     fn a_teams_members_stand_under_their_states_section_counted() {
-        let view = kind("team").unwrap().expand(&json!({
-            "stopped": [{ "name": "b-api-2" }],
-            "working": [{ "name": "sam", "role": "lead", "on": "Release notes", "since": "2026-12-09T08:10:00Z" }, { "name": "ana" }],
-            "blocked": [{ "name": "kim", "on": "Waits for the key" }],
-            "done": [{ "name": "dana" }],
-        }))
-        .unwrap();
+        let view = kind("team")
+            .unwrap()
+            .expand(&json!({
+                "stopped": [{ "name": "b-api-2" }],
+                "working": [{ "name": "sam", "role": "lead", "on": "Release notes", "since": "2026-12-09T08:10:00Z" }, { "name": "ana" }],
+                "blocked": [{ "name": "kim", "on": "Waits for the key" }],
+                "done": [{ "name": "dana" }],
+            }))
+            .unwrap();
         let sections: Vec<(String, Value, bool, Vec<String>)> = view["children"]
             .as_array()
             .unwrap()
@@ -721,7 +740,8 @@ mod tests {
     /// in the app's catalog (which `tools/dev/words gather` never fills from a kind: it reads
     /// Rust). (Faults: an example the skill gives that a host refuses; a view that leaves
     /// `each` or `{{@` for the app; a decision's choice made the default; an agent's words
-    /// looked up in the app's catalog; a kind's button said in English in every language.)
+    /// looked up in the app's catalog; a kind's button, or its words once pressed, said in
+    /// English in every language.)
     #[test]
     fn each_kinds_example_expands_to_plain_blocks() {
         /// The kind's own forms left in `value`: an object with `each`, `if`, `unless` or
@@ -744,6 +764,14 @@ mod tests {
         fn bound_marks(block: &Value, out: &mut Vec<String>, literals: &mut Vec<String>) {
             match block {
                 Value::Object(map) => {
+                    // (A button's words once pressed, marked or not: a kind's view is the
+                    // host's, so the app says them in the person's language.)
+                    if let Some(pressed) = map.get("pressed") {
+                        match pressed.as_str() {
+                            Some(t) if !t.contains("{{") && !t.trim().is_empty() => literals.push(t.to_owned()),
+                            _ => out.push(format!("pressed: {pressed}")),
+                        }
+                    }
                     if map.get("words").and_then(Value::as_str) == Some("app") {
                         let kind = map.get("type").and_then(Value::as_str).unwrap_or_default();
                         let facts = kind == "facts";

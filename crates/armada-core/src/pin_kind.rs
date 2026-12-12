@@ -80,7 +80,10 @@ impl super::ArmadaEngine {
             let wait = (first + PIN_ASK_EVERY_MS - now + 59_999) / 60_000;
             return Err((
                 "pin_asks_often".into(),
-                format!("you asked for the person {} times in the last {every} min: an agent asks at most {PIN_ASKS_MOST} times in {every} min, whichever its pins (again in {wait} min)", lately.len()),
+                format!(
+                    "you asked for the person {} times in the last {every} min: an agent asks at most {PIN_ASKS_MOST} times in {every} min, whichever its pins (again in {wait} min)",
+                    lately.len()
+                ),
             ));
         }
         lately.push(now);
@@ -283,7 +286,11 @@ mod tests {
     }
 
     fn set(eng: &Arc<ArmadaEngine>, by: &CallerContext, kind: Option<&str>, view: Option<Value>, data: Option<Value>) -> RpcReply {
-        ask(eng, by, Request::PinSet { tree_id: "site".into(), name: "work".into(), title: Some("Work".into()), view, data, owner: None, wide: None, pictures: None, look: false, kind: kind.map(Into::into) })
+        ask(
+            eng,
+            by,
+            Request::PinSet { tree_id: "site".into(), name: "work".into(), title: Some("Work".into()), view, data, owner: None, wide: None, pictures: None, look: false, kind: kind.map(Into::into) },
+        )
     }
 
     fn kept(eng: &Arc<ArmadaEngine>) -> PinInfo {
@@ -442,7 +449,18 @@ mod tests {
     }
 
     fn pin_set(eng: &Arc<ArmadaEngine>, by: &CallerContext, name: &str, kind: Option<&str>, view: Option<Value>, data: Value) -> RpcReply {
-        let request = Request::PinSet { tree_id: "site".into(), name: name.into(), title: Some(name.into()), view, data: Some(data), owner: None, wide: None, pictures: None, look: false, kind: kind.map(Into::into) };
+        let request = Request::PinSet {
+            tree_id: "site".into(),
+            name: name.into(),
+            title: Some(name.into()),
+            view,
+            data: Some(data),
+            owner: None,
+            wide: None,
+            pictures: None,
+            look: false,
+            kind: kind.map(Into::into),
+        };
         ask(eng, by, request)
     }
 
@@ -590,7 +608,7 @@ mod tests {
 
         // (Pressed, then answered by its agent: the first tell's item answered, by sam; the
         // second's, of the question still open, open.)
-        let press = Request::PinAction { tree_id: "site".into(), name: "db".into(), action: "choose:db:0".into(), values: json!({}), attached: None };
+        let press = Request::PinAction { tree_id: "site".into(), name: "db".into(), action: "choose:db:0".into(), values: json!({}), attached: None, grid: None, ticked: None };
         assert!(ask(&eng, &sam, press).ok);
         let answered = json!({ "questions": [question("db", Some("yes")), question("host", None)] });
         assert!(ask(&eng, &b1, Request::PinData { tree_id: "site".into(), name: "db".into(), data: answered, merge: false, look: false }).ok);

@@ -11,12 +11,12 @@ use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex as StdMutex, mpsc::SyncSender};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use olo_armada_proto::holds::{HOLD_WAIT_DEFAULT_SECS, HOLD_WAIT_MAX_SECS, HoldKind, RECLAIM_SECS};
 use olo_armada_proto::{EventKind, JobRecord, JobStatus, LockInfo, ServerPush, SlotInfo, new_id, now_ms};
 use olo_armada_pty::{JobHandoff, JobTerm, PtyEvent, PtyManager, PtySession};
-use olo_armada_proto::holds::{HOLD_WAIT_DEFAULT_SECS, HOLD_WAIT_MAX_SECS, HoldKind, RECLAIM_SECS};
 
 use crate::db::Db;
 
@@ -233,7 +233,7 @@ pub struct JobRunner {
 }
 
 impl JobRunner {
-    pub fn new(db: Arc<Db>, state_dir: PathBuf, push_tx: crate::engine::PushSubs, ptys: Arc<PtyManager>) -> Self {
+    pub(crate) fn new(db: Arc<Db>, state_dir: PathBuf, push_tx: crate::engine::PushSubs, ptys: Arc<PtyManager>) -> Self {
         let mut state = CoordState { push: Some(push_tx.clone()), ..CoordState::default() };
         // (`build`, sized by the computer till anyone sets it: `oa slot set build N`.)
         state.slots.insert("build".into(), (build_places_here(), Vec::new(), VecDeque::new()));
@@ -392,7 +392,8 @@ impl JobRunner {
         let Ok(Some(saved)) = self.db.get_meta(CHILDREN_LEFT) else { return };
         let _ = self.db.set_meta(CHILDREN_LEFT, None);
         let left: Vec<(libc::pid_t, u64)> = serde_json::from_str(&saved).unwrap_or_default();
-        let ours: Vec<(libc::pid_t, OwnedFd)> = left.into_iter().filter(|(pid, at)| !taken.contains(pid) && own_child(*pid, *at)).filter_map(|(pid, at)| pidfd_of(pid, at).map(|fd| (pid, fd))).collect();
+        let ours: Vec<(libc::pid_t, OwnedFd)> =
+            left.into_iter().filter(|(pid, at)| !taken.contains(pid) && own_child(*pid, *at)).filter_map(|(pid, at)| pidfd_of(pid, at).map(|fd| (pid, fd))).collect();
         if ours.is_empty() {
             return;
         }
@@ -482,8 +483,11 @@ impl JobRunner {
         if free_askers_gone(&mut st, &self.db) {
             cv.notify_all();
         }
-        let mut out: Vec<SlotInfo> =
-            st.slots.iter().map(|(name, (cap, held, q))| SlotInfo { name: name.clone(), capacity: *cap, held_by: held.clone(), queued: q.iter().cloned().collect(), holders: Vec::new(), waiting: Vec::new() }).collect();
+        let mut out: Vec<SlotInfo> = st
+            .slots
+            .iter()
+            .map(|(name, (cap, held, q))| SlotInfo { name: name.clone(), capacity: *cap, held_by: held.clone(), queued: q.iter().cloned().collect(), holders: Vec::new(), waiting: Vec::new() })
+            .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
@@ -795,7 +799,15 @@ impl JobRunner {
             job.status = JobStatus::Running;
             job.started_at = Some(now_ms());
             save_running(&coord, &db, &mut job);
-            emit_event(&db, &push_tx, &job.tree_id, job.requested_by.as_deref(), EventKind::JobStarted, format!("job `{}` started (log: {})", job.name, log_path.display()), serde_json::to_value(&job).unwrap_or_default());
+            emit_event(
+                &db,
+                &push_tx,
+                &job.tree_id,
+                job.requested_by.as_deref(),
+                EventKind::JobStarted,
+                format!("job `{}` started (log: {})", job.name, log_path.display()),
+                serde_json::to_value(&job).unwrap_or_default(),
+            );
 
             // (Counted from its tries before, where a build before this one started it.)
             let mut attempts = job.retries;
@@ -1289,7 +1301,14 @@ impl JobRunner {
     /// waits. `say` is told how it stands (queued, held, or why not) and answers whether it
     /// could say it. Returns once it is over, everything given back. Nothing wakes while it
     /// waits or holds but a change to what it waits for, or its connection's close.
-    pub fn hold(&self, ask: &olo_armada_proto::holds::HoldAsk, tree: Option<&str>, holder: &str, conn: &std::os::unix::net::UnixStream, say: &mut dyn FnMut(olo_armada_proto::holds::HoldSaid) -> bool) {
+    pub fn hold(
+        &self,
+        ask: &olo_armada_proto::holds::HoldAsk,
+        tree: Option<&str>,
+        holder: &str,
+        conn: &std::os::unix::net::UnixStream,
+        say: &mut dyn FnMut(olo_armada_proto::holds::HoldSaid) -> bool,
+    ) {
         use olo_armada_proto::holds::HoldSaid;
         use std::sync::atomic::{AtomicBool, Ordering};
         let refused = |say: &mut dyn FnMut(HoldSaid) -> bool, why: String| {
@@ -1529,7 +1548,10 @@ impl JobRunner {
                 }
                 continue;
             }
-            if child && !agents && let Some(pid) = job.pid {
+            if child
+                && !agents
+                && let Some(pid) = job.pid
+            {
                 st.active.insert(job.job_id.clone());
                 st.running_pgids.insert(job.job_id.clone(), pid);
                 drop(st);
@@ -2421,7 +2443,7 @@ fn save_locks(db: &Db, st: &CoordState) {
 fn finish(
     coord: &Arc<(StdMutex<CoordState>, Condvar)>,
     db: &Db,
-    push_tx: &olo_sync::Mutex<Vec<(u64, SyncSender<ServerPush>)>>,
+    push_tx: &crate::engine::PushSubs,
     job: &mut JobRecord,
     log_path: &Path,
     code: Option<i32>,
@@ -2478,7 +2500,7 @@ fn finish(
 /// program's next question came before them, under load, and the notice of the question
 /// answered named the next, which was then told again.) What is kept is returned, to be
 /// given outside the order. Nothing where it has ended meanwhile.
-fn said_asking(db: &Db, coord: &(StdMutex<CoordState>, Condvar), push_tx: &olo_sync::Mutex<Vec<(u64, SyncSender<ServerPush>)>>, job_id: &str, last: &[String]) -> Option<Give> {
+fn said_asking(db: &Db, coord: &(StdMutex<CoordState>, Condvar), push_tx: &crate::engine::PushSubs, job_id: &str, last: &[String]) -> Option<Give> {
     let told = {
         let st = coord.0.lock().unwrap_or_else(|e| e.into_inner());
         if !st.active.contains(job_id) {
@@ -2502,7 +2524,7 @@ fn said_asking(db: &Db, coord: &(StdMutex<CoordState>, Condvar), push_tx: &olo_s
 /// Job `job_id`, on a terminal, asks no longer, in [`Asking::order`]: `answered` (Enter
 /// pressed at it), or writing again. The runner's word first, so `oa job wait` stops saying
 /// it asks at once; then its record and an event. Nothing where it has ended meanwhile.
-fn no_longer_asking(db: &Db, coord: &(StdMutex<CoordState>, Condvar), push_tx: &olo_sync::Mutex<Vec<(u64, SyncSender<ServerPush>)>>, job_id: &str, answered: bool) {
+fn no_longer_asking(db: &Db, coord: &(StdMutex<CoordState>, Condvar), push_tx: &crate::engine::PushSubs, job_id: &str, answered: bool) {
     {
         let mut st = coord.0.lock().unwrap_or_else(|e| e.into_inner());
         if !st.active.contains(job_id) {
@@ -2870,10 +2892,8 @@ fn release_slot(coord: &(StdMutex<CoordState>, Condvar), db: &Db, slot_name: &st
 /// The slots or the locks changed (a place taken or given back, a queue's, a size): said to
 /// who shows them ([`ServerPush::SlotsChanged`]), under the runner's lock.
 fn slots_changed(st: &CoordState) {
-    if let Some(push) = &st.push
-        && let Ok(mut subs) = push.lock()
-    {
-        subs.retain(|(_, tx)| tx.try_send(ServerPush::SlotsChanged).is_ok());
+    if let Some(push) = &st.push {
+        let _ = crate::engine::send_push_subs(push, &ServerPush::SlotsChanged, |_| true);
     }
 }
 
@@ -2906,7 +2926,7 @@ fn free_askers_gone(st: &mut CoordState, db: &Db) -> bool {
     !gone.is_empty()
 }
 
-fn mark_cancelled(coord: &(StdMutex<CoordState>, Condvar), db: &Db, push_tx: &olo_sync::Mutex<Vec<(u64, SyncSender<ServerPush>)>>, job: &mut JobRecord) {
+fn mark_cancelled(coord: &(StdMutex<CoordState>, Condvar), db: &Db, push_tx: &crate::engine::PushSubs, job: &mut JobRecord) {
     job.cancelled_by = coord.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled_by.remove(&job.job_id);
     job.status = JobStatus::Cancelled;
     job.finished_at = Some(now_ms());
@@ -2915,11 +2935,9 @@ fn mark_cancelled(coord: &(StdMutex<CoordState>, Condvar), db: &Db, push_tx: &ol
     given(ended(coord, job));
 }
 
-fn emit_event(db: &Db, push_tx: &olo_sync::Mutex<Vec<(u64, SyncSender<ServerPush>)>>, tree_id: &str, handle: Option<&str>, kind: EventKind, summary: String, payload: serde_json::Value) {
-    if let Ok(ev) = db.append_event(tree_id, None, handle, kind, summary, payload, None)
-        && let Ok(mut subs) = push_tx.lock()
-    {
-        subs.retain(|(_, tx)| tx.try_send(ServerPush::Event(ev.clone())).is_ok());
+fn emit_event(db: &Db, push_tx: &crate::engine::PushSubs, tree_id: &str, handle: Option<&str>, kind: EventKind, summary: String, payload: serde_json::Value) {
+    if let Ok(ev) = db.append_event(tree_id, None, handle, kind, summary, payload, None) {
+        let _ = crate::engine::send_push_subs(push_tx, &ServerPush::Event(ev), |_| true);
     }
 }
 
@@ -3020,7 +3038,8 @@ mod tests {
         assert!(fd >= 300);
         let listed = dir.join("fds");
         let script = format!("for f in /proc/self/fd/*; do echo ${{f##*/}}; done > {}", listed.display());
-        let job = runner.submit("t1".into(), Some("lead".into()), "fds".into(), vec!["/bin/sh".into(), "-c".into(), script], "/var/tmp".into(), None, None, None, false, None, None, false, None).unwrap();
+        let job =
+            runner.submit("t1".into(), Some("lead".into()), "fds".into(), vec!["/bin/sh".into(), "-c".into(), script], "/var/tmp".into(), None, None, None, false, None, None, false, None).unwrap();
         let ended = runner.wait_job(&job.job_id, 10).unwrap();
         // SAFETY: the copy made above, ours to close.
         unsafe { libc::close(fd) };
@@ -3055,7 +3074,14 @@ mod tests {
             quiet: false,
             pid: None,
             pid_started: None,
-            end_unknown: None, rerun_by: None, rerun_of: None, cancel_asked: false, tty: false, asking: false, archived_at: None, archived_by: None,
+            end_unknown: None,
+            rerun_by: None,
+            rerun_of: None,
+            cancel_asked: false,
+            tty: false,
+            asking: false,
+            archived_at: None,
+            archived_by: None,
         }
     }
 
@@ -3111,12 +3137,24 @@ mod tests {
         running("persons", "@olo-test", "sleep 0.5; exit 7");
         let agents = running("agents", "builder-1", "sleep 60");
         let waited = dir.join("waited");
-        db.save_job(&JobRecord { command: vec!["/bin/sh".into(), "-c".into(), format!("echo >> {}", waited.display())], output_path: Some(dir.join("waiting.log").to_string_lossy().into_owned()), ..a_job("waiting", "@olo-test", JobStatus::Queued) }).unwrap();
+        db.save_job(&JobRecord {
+            command: vec!["/bin/sh".into(), "-c".into(), format!("echo >> {}", waited.display())],
+            output_path: Some(dir.join("waiting.log").to_string_lossy().into_owned()),
+            ..a_job("waiting", "@olo-test", JobStatus::Queued)
+        })
+        .unwrap();
         // (A person's job a daemon stopped left running: no child of this process, its
         // shell gone and it handed on; holding a place of the build slot.)
         let out = Command::new("sh").args(["-c", "sleep 1.5 </dev/null >/dev/null 2>&1 & echo $!"]).output().unwrap();
         let outlived: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-        db.save_job(&JobRecord { pid: Some(outlived), pid_started: proc_start(outlived).map(|(at, _)| at), started_at: Some(now_ms()), slot_name: Some("build".into()), ..a_job("outlived", "@olo-test", JobStatus::Running) }).unwrap();
+        db.save_job(&JobRecord {
+            pid: Some(outlived),
+            pid_started: proc_start(outlived).map(|(at, _)| at),
+            started_at: Some(now_ms()),
+            slot_name: Some("build".into()),
+            ..a_job("outlived", "@olo-test", JobStatus::Running)
+        })
+        .unwrap();
         db.save_slot(&SlotInfo { name: "build".into(), capacity: 4, held_by: vec!["outlived".into()], queued: Vec::new(), holders: Vec::new(), waiting: Vec::new() }).unwrap();
         // (One that had ended as the daemon went, its place not given back yet: saved ended,
         // then given back, and the exec came between.)
@@ -3173,7 +3211,23 @@ mod tests {
     /// Job `name` asked of `runner` by a person, on a terminal of its own (B-2): `script`, by
     /// the shell.
     fn ask_tty(runner: &JobRunner, name: &str, script: &str) -> JobRecord {
-        runner.submit("t1".into(), Some("@olo-test".into()), name.into(), vec!["/bin/sh".into(), "-c".into(), script.into()], "/var/tmp".into(), None, None, None, false, None, None, false, Some(OnTerminal { init: None })).unwrap()
+        runner
+            .submit(
+                "t1".into(),
+                Some("@olo-test".into()),
+                name.into(),
+                vec!["/bin/sh".into(), "-c".into(), script.into()],
+                "/var/tmp".into(),
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+                false,
+                Some(OnTerminal { init: None }),
+            )
+            .unwrap()
     }
 
     /// The agents a test's jobs are asked by, each its record in `db`: the runner saves an
@@ -3421,7 +3475,9 @@ mod tests {
         let next = runner_on(&db, &dir);
         next.take_up();
         let mine = |id: &str| next.wait_job(id, 10).unwrap();
-        for (job, code) in [(db.get_job(&ended.job_id).unwrap().unwrap(), 3), (db.get_job(&ended_tty.job_id).unwrap().unwrap(), 6), (db.get_job(&agents.job_id).unwrap().unwrap(), 4), (mine(&late.job_id), 5)] {
+        for (job, code) in
+            [(db.get_job(&ended.job_id).unwrap().unwrap(), 3), (db.get_job(&ended_tty.job_id).unwrap().unwrap(), 6), (db.get_job(&agents.job_id).unwrap().unwrap(), 4), (mine(&late.job_id), 5)]
+        {
             assert_eq!((job.status, job.exit_code, job.end_unknown.as_deref()), (JobStatus::Failed, Some(code), None), "{}: {}", job.name, how_it_ended(&job));
         }
         assert_eq!(mine(&cancelled.job_id).status, JobStatus::Cancelled);
@@ -3475,6 +3531,5 @@ mod tests {
 
         let events = db.list_events_since("t1", 0, &[EventKind::JobFinished], 10).unwrap();
         assert_eq!(events.len(), 3);
-
     }
 }

@@ -42,7 +42,7 @@ pub const MESSAGE_FILE: &str = ".olo-message-";
 /// The daemon's own folder of the items agents sent, in its state folder.
 const DELIVERIES: &str = "deliveries";
 /// How long a file's stream may say nothing before it is given up.
-const STALL: Duration = Duration::from_secs(60);
+pub(super) const STALL: Duration = Duration::from_secs(60);
 /// How a file being written begins its name, in either folder: never shown to anyone, and
 /// removed where one is left (the daemon ended as it wrote).
 const PART: &str = ".olo-part-";
@@ -61,7 +61,7 @@ pub struct Files {
 }
 
 /// Room held for a transfer under way, given back as it ends, however it ends.
-struct Held<'a> {
+pub(super) struct Held<'a> {
     files: &'a Files,
     key: String,
     bytes: u64,
@@ -82,7 +82,7 @@ impl Drop for Held<'_> {
 impl Files {
     /// `bytes` held against `key`, where they fit within `most` beside `there` (what is
     /// kept) and what is held already; else what is kept and held, to say.
-    fn hold(&self, key: String, there: u64, bytes: u64, most: u64) -> Result<Held<'_>, u64> {
+    pub(super) fn hold(&self, key: String, there: u64, bytes: u64, most: u64) -> Result<Held<'_>, u64> {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         let used = there + held.get(&key).copied().unwrap_or(0);
         if used.saturating_add(bytes) > most {
@@ -207,12 +207,18 @@ pub fn serve(engine: &ArmadaEngine, said: &str, mut reader: BufReader<UnixStream
     let last = match serde_json::from_str::<FileHeader>(said) {
         Err(e) => Some(FileAnswer::refused("bad_header", format!("not a file's header: {e}"))),
         Ok(header) => match (header.ask, principal) {
-            (FileAsk::Put { tree_id, handle, name, size, confirms }, Principal::Operator) if people => put(engine, &tree_id, &handle, &name, size, confirms, header.user.as_ref(), &mut reader, &mut out),
+            (FileAsk::Put { tree_id, handle, name, size, confirms }, Principal::Operator) if people => {
+                put(engine, &tree_id, &handle, &name, size, confirms, header.user.as_ref(), &mut reader, &mut out)
+            }
             (FileAsk::Get { tree_id, item_id }, Principal::Operator) if people => get(engine, &tree_id, &item_id, &mut out),
             // (An agent's: a file on a pin of its own, or its project's where it is the lead.)
             (FileAsk::Get { tree_id, item_id }, Principal::Agent { .. }) => pin_files::get(engine, principal, &tree_id, &item_id, &mut out),
             (FileAsk::HomeGet { path }, _) => match super::access::may_use_home_files(engine, principal, people) {
                 Ok(()) => super::home_files::get(engine, &path, &mut out),
+                Err((code, why)) => Some(FileAnswer::refused(code, why)),
+            },
+            (FileAsk::HomePut { dir }, _) => match super::access::may_use_home_files(engine, principal, people) {
+                Ok(()) => super::home_files::upload::serve(engine, &dir, &mut reader, &mut out),
                 Err((code, why)) => Some(FileAnswer::refused(code, why)),
             },
             (FileAsk::Send { name, size, note, pin, file }, Principal::Agent { .. }) => Some(send(engine, principal, &name, size, &note, pin.as_deref(), file, &mut reader, &mut out)),
@@ -244,7 +250,17 @@ fn say(out: &mut UnixStream, answer: &FileAnswer) {
 /// A person's file put in agent `handle`'s own folder: the last answer; none where the app,
 /// which `confirms`, ended the stream before saying it had the path (the file taken away).
 #[allow(clippy::too_many_arguments)]
-fn put(engine: &ArmadaEngine, tree_id: &str, handle: &str, name: &str, size: u64, confirms: bool, user: Option<&UserIdentity>, reader: &mut BufReader<UnixStream>, out: &mut UnixStream) -> Option<FileAnswer> {
+fn put(
+    engine: &ArmadaEngine,
+    tree_id: &str,
+    handle: &str,
+    name: &str,
+    size: u64,
+    confirms: bool,
+    user: Option<&UserIdentity>,
+    reader: &mut BufReader<UnixStream>,
+    out: &mut UnixStream,
+) -> Option<FileAnswer> {
     let Ok(agent) = engine.db.get_agent(tree_id, handle) else {
         return Some(FileAnswer::refused("no_agent", format!("`{handle}` isn’t an agent of `{tree_id}`")));
     };
@@ -439,7 +455,10 @@ fn room_for_sent<'a>(engine: &'a ArmadaEngine, tree_id: &str, size: u64) -> Resu
         return Err(Box::new(FileAnswer::refused("files_full", format!("the project’s sent files are {count} items, its most: {rm}"))));
     }
     engine.files.hold(format!("tree:{tree_id}"), there, size, f::DELIVERY_TREE_MAX).map_err(|used| {
-        Box::new(FileAnswer::refused("files_full", format!("the project’s sent files come to {} of {}, and {} more doesn’t fit: {rm}", size_said(used), size_said(f::DELIVERY_TREE_MAX), size_said(size))))
+        Box::new(FileAnswer::refused(
+            "files_full",
+            format!("the project’s sent files come to {} of {}, and {} more doesn’t fit: {rm}", size_said(used), size_said(f::DELIVERY_TREE_MAX), size_said(size)),
+        ))
     })
 }
 
@@ -726,17 +745,11 @@ pub(crate) fn write_message(engine: &ArmadaEngine, agent_id: &str, id: &str, tex
 
 fn pasted_list(engine: &ArmadaEngine, tree_id: &str, folder: Option<&HeldDir>) -> ResponseData {
     let mut files: Vec<PastedFile> = folder
-        .map(|folder| {
-            pasted_names(folder)
-                .into_iter()
-                .filter_map(|name| stat_at(folder, &name).map(|st| PastedFile { name, size: st.st_size as u64, at_ms: st.st_mtime * 1000 }))
-                .collect()
-        })
+        .map(|folder| pasted_names(folder).into_iter().filter_map(|name| stat_at(folder, &name).map(|st| PastedFile { name, size: st.st_size as u64, at_ms: st.st_mtime * 1000 })).collect())
         .unwrap_or_default();
     files.sort_by(|a, b| b.at_ms.cmp(&a.at_ms).then_with(|| a.name.cmp(&b.name)));
     ResponseData::Pasted { files, retention_days: retention_days(engine, tree_id).unwrap_or(0) }
 }
-
 
 /// What the tree's agents sent its people (not a pin's files), newest first.
 fn sent(engine: &ArmadaEngine, tree_id: &str) -> Result<Vec<Delivery>, crate::db::DbError> {
@@ -770,6 +783,7 @@ fn tell_tree(engine: &ArmadaEngine, tree_id: &str) {
 /// database says of it as it goes, never on a list read before. A read that fails takes
 /// nothing: a store that can't be read is no empty one.
 pub fn sweep_at_start(engine: &ArmadaEngine) {
+    super::home_files::upload::recover(engine);
     if let Ok(folder) = deliveries(engine) {
         sweep_deliveries(engine, &folder);
     }
@@ -890,11 +904,7 @@ fn sweep_folder(folder: &HeldDir, days: Option<u32>, parts_after: Duration) {
         if st.st_mode & libc::S_IFMT != libc::S_IFREG {
             continue;
         }
-        let old = if name.starts_with(PART) {
-            !written_within(&st, parts_after)
-        } else {
-            days.is_some_and(|days| days > 0 && !written_within(&st, Duration::from_secs(u64::from(days) * 86_400)))
-        };
+        let old = if name.starts_with(PART) { !written_within(&st, parts_after) } else { days.is_some_and(|days| days > 0 && !written_within(&st, Duration::from_secs(u64::from(days) * 86_400))) };
         if old {
             unlink(folder, &name);
         }
@@ -919,8 +929,20 @@ fn deliveries(engine: &ArmadaEngine) -> std::io::Result<HeldDir> {
 fn take_bytes(folder: &HeldDir, reader: &mut BufReader<UnixStream>, size: u64) -> Result<(String, String), String> {
     let part = format!("{PART}{}", new_id());
     let mut file = folder.at(&part, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600).map(std::fs::File::from).map_err(|e| format!("a file couldn’t be made on the host: {e}"))?;
+    match receive_bytes(reader, &mut file, size) {
+        Ok(digest) => Ok((part, digest)),
+        Err(why) => {
+            drop(file);
+            unlink(folder, &part);
+            Err(why)
+        }
+    }
+}
+
+/// Read exactly one file from FILES and hash the bytes as they are written.
+pub(super) fn receive_bytes(reader: &mut impl std::io::Read, file: &mut impl std::io::Write, size: u64) -> Result<String, String> {
     let mut hash = sha2::Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; size.min(64 * 1024) as usize];
     let mut got = 0u64;
     let mut failed = None;
     while got < size {
@@ -950,11 +972,9 @@ fn take_bytes(folder: &HeldDir, reader: &mut BufReader<UnixStream>, size: u64) -
         failed = Some(format!("it ended at {} of {}", size_said(got), size_said(size)));
     }
     if let Some(why) = failed {
-        drop(file);
-        unlink(folder, &part);
         return Err(why);
     }
-    Ok((part, hash.finalize().iter().map(|b| format!("{b:02x}")).collect()))
+    Ok(f::digest_hex(&hash.finalize()))
 }
 
 /// Part `part` of `folder` given the first free name of `name`'s ("name 2.ext", …): never
@@ -1008,7 +1028,7 @@ fn disk_short(dir: &Path, size: u64) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
@@ -1029,7 +1049,7 @@ mod tests {
     }
 
     /// Agent `handle` of tree `t` (a harness's, so a lead can be one), below `parent`.
-    pub(super) fn add(eng: &ArmadaEngine, handle: &str, parent: Option<&str>) -> String {
+    pub(in crate::engine) fn add(eng: &ArmadaEngine, handle: &str, parent: Option<&str>) -> String {
         let mut m = AgentManifest::minimal("t", handle, CliKind::Claude, "/srv/t");
         m.parent_handle = parent.map(str::to_owned);
         if parent.is_none() {
@@ -1040,7 +1060,7 @@ mod tests {
     }
 
     /// Agent `handle`'s socket's principal, as a run of it has (one opened for it).
-    pub(super) fn agent(eng: &Arc<ArmadaEngine>, handle: &str) -> Principal {
+    pub(in crate::engine) fn agent(eng: &Arc<ArmadaEngine>, handle: &str) -> Principal {
         let id = eng.db.get_agent("t", handle).unwrap().agent_id;
         let ep = eng.endpoints.get("t", handle).unwrap_or_else(|| eng.endpoints.open(eng, "t", handle, &id, false).unwrap());
         ep.principal()
@@ -1077,7 +1097,7 @@ mod tests {
         answer(&mut answers)
     }
 
-    pub(super) fn names(dir: &std::path::Path) -> Vec<String> {
+    pub(in crate::engine) fn names(dir: &std::path::Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         names
@@ -1424,7 +1444,18 @@ mod tests {
         let watch = RpcEnvelope {
             id: 9,
             caller: CallerContext::operator(),
-            request: Request::Watch { tree_id: "t".into(), since: Some(0), role_cursor: None, kinds: Vec::new(), timeout_secs: 0, limit: 100, ack_seq: None, auto_ack: false, handles: Vec::new(), full: false },
+            request: Request::Watch {
+                tree_id: "t".into(),
+                since: Some(0),
+                role_cursor: None,
+                kinds: Vec::new(),
+                timeout_secs: 0,
+                limit: 100,
+                ack_seq: None,
+                auto_ack: false,
+                handles: Vec::new(),
+                full: false,
+            },
         };
         let kinds_said = |line: String| {
             let (ours, theirs) = UnixStream::pair().unwrap();
@@ -1517,7 +1548,8 @@ mod tests {
             let got = picture(&eng, "lead", "shots", name, &bytes);
             assert!(!got.ok && got.code.as_deref() == Some("bad_picture") && got.why().contains(said), "{name}: {got:?}");
         }
-        let big = ask(&eng, agent(&eng, "lead"), FileAsk::Send { name: "big.png".into(), size: olo_armada_proto::PIN_PICTURE_MAX_BYTES + 1, note: String::new(), pin: Some("shots".into()), file: false }).2;
+        let big =
+            ask(&eng, agent(&eng, "lead"), FileAsk::Send { name: "big.png".into(), size: olo_armada_proto::PIN_PICTURE_MAX_BYTES + 1, note: String::new(), pin: Some("shots".into()), file: false }).2;
         assert_eq!(big.code.as_deref(), Some("too_big"), "{big:?}");
         assert!(names(&eng.state_dir.join("deliveries")).is_empty(), "something refused was kept");
 
@@ -1622,7 +1654,11 @@ mod tests {
         };
         let set_with = |view: Option<serde_json::Value>, data: Option<serde_json::Value>, pictures: Option<Vec<(&str, &str)>>, wide: Option<bool>| {
             let pictures = pictures.map(|p| p.into_iter().map(|(key, item_id)| olo_armada_proto::PinPictureSet { key: key.into(), item_id: item_id.into() }).collect());
-            pin_request(&eng, Some("lead"), Request::PinSet { tree_id: "t".into(), name: "shots".into(), title: Some("Shots".into()), view, data, owner: None, wide, pictures, look: false, kind: None })
+            pin_request(
+                &eng,
+                Some("lead"),
+                Request::PinSet { tree_id: "t".into(), name: "shots".into(), title: Some("Shots".into()), view, data, owner: None, wide, pictures, look: false, kind: None },
+            )
         };
         let set = |view, pictures, wide| set_with(view, None, pictures, wide);
         let both = serde_json::json!({ "type": "pictures", "items": [{ "picture": "before" }, { "picture": "after" }] });

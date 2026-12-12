@@ -130,7 +130,14 @@ fn ui_lint_every_panel() {
         crate::form::EVERY_RESET.store(every_reset, std::sync::atomic::Ordering::Relaxed);
         let (w, h) = panel.design();
         // (As Preferences opens it: following what it shows.)
-        let options = WindowOptions::new(panel.title(), w, h).fits_content();
+        let options = WindowOptions::new(panel.window_title(), w, h).fits_content();
+        let name = if olo_kit::words::current().code == "de" {
+            olo_kit::words::lookup(panel.title()).unwrap_or_else(|| panic!("{} has no German window title", panel.title()))
+        } else {
+            olo_kit::words::tr(panel.title())
+        };
+        let title = if Panel::APPS.contains(&panel) || matches!(panel, Panel::Deskbar | Panel::Notifications | Panel::Phone) { olo_kit::tr!("{} Preferences", name) } else { name.to_owned() };
+        assert_eq!(options.title.as_ref(), title, "{} window title", panel.arg());
         // Room kept for what the lint doesn't draw (Telegram's sign-in:
         // a QR code to scan, and the code and password steps; a finger
         // being enrolled in Touch ID: what to do, a progress bar and
@@ -259,6 +266,28 @@ fn ui_lint_display_colour() {
         view
     });
     assert_clean("Display's Colour tab", &found);
+}
+
+/// The selected values in Display use the catalog even when a reason or
+/// a text mode is composed from several words. Read the actual pop-ups.
+#[ignore = "live: rendering, headless windows"]
+#[test]
+fn ui_lint_display_automatic_choices_are_localized() {
+    let mut lint = Lint::new();
+    fresh();
+    let (w, h) = Panel::Display.size();
+    let options = WindowOptions::new(Panel::Display.window_title(), w as f32, h as f32).fits_content();
+    let trees = lint.trees(&options, |cx| PanelView::new(Panel::Display, Settings::default(), cx));
+    let expected = if olo_kit::words::current().code == "de" {
+        [("Technik", "Automatisch: Mini-LED-LCD (von Olo geschätzt)"), ("Farbstreifen", "Automatisch: Unbekannt (von Olo geschätzt)"), ("Text", "Automatisch: Graustufen mit Hinting")]
+    } else if olo_kit::words::current().code == "en" {
+        [("Technology", "Automatic: Mini-LED LCD (Olo's guess)"), ("Stripes", "Automatic: Unknown (Olo's guess)"), ("Text", "Automatic: Grey-scale, hinted")]
+    } else {
+        return;
+    };
+    for (label, choice) in expected {
+        assert!(trees.iter().any(|(_, nodes)| nodes.iter().any(|n| n.role == "ComboBox" && n.name.as_deref() == Some(label) && n.value.as_deref() == Some(choice))), "{label} should show {choice:?}");
+    }
 }
 
 /// Keyboard's Keyboards tab (beside the Keyboard tab the panel lint
@@ -513,6 +542,32 @@ fn ui_lint_try_voice() {
         }
     }
     assert_clean("Try Voice Processing", &found);
+}
+
+/// About Olo's Software Update in every state: up to date, release with 3 long
+/// sentences, release with no summary, installing, local build with closing
+/// apps, both ready, fork on and reachable, fork wrong name, fork empty, and
+/// long `owner/name`.
+#[ignore = "live: rendering, headless windows"]
+#[test]
+fn ui_lint_about_states() {
+    let mut lint = Lint::new();
+    fresh();
+    let mut found = Vec::new();
+    let (w, h) = Panel::About.design();
+    let options = WindowOptions::new(Panel::About.title(), w, h).fits_content();
+    for &kind in crate::about::lint_states() {
+        for f in lint.window(&options, move |cx| {
+            let mut view = PanelView::new(Panel::About, Settings::default(), cx);
+            if let crate::panel::State::About(st) = &mut view.state {
+                crate::about::for_lint(st, cx, kind);
+            }
+            view
+        }) {
+            found.push(olo_kit::lint::Found { text: format!("About Olo ({kind}): {}", f.text), ..f });
+        }
+    }
+    assert_clean("About Olo Software Update states", &found);
 }
 
 /// A name from the test data or this computer: a display's ("D0 Built-in

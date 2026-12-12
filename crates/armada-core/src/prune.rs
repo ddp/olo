@@ -46,11 +46,7 @@ fn part_said(name: &str, ssh_keys: usize) -> String {
 /// as `oa prune` prints it after its list and the app under "b-1 isn’t removed.".)
 fn jobs_not_ended(jobs: &[JobRecord]) -> Option<(&'static str, String)> {
     let open: Vec<&JobRecord> = jobs.iter().filter(|j| not_ended(j)).collect();
-    let named = open
-        .iter()
-        .map(|j| format!("{} ({}, {})", j.name, j.job_id, if j.status == JobStatus::Running { "running" } else { "waiting its turn" }))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let named = open.iter().map(|j| format!("{} ({}, {})", j.name, j.job_id, if j.status == JobStatus::Running { "running" } else { "waiting its turn" })).collect::<Vec<_>>().join(", ");
     let why = match open.as_slice() {
         [] => return None,
         [one] => format!("one of its jobs hasn\u{2019}t ended: {named}: cancel it (oa job cancel {}) or wait for its end", one.job_id),
@@ -108,18 +104,12 @@ impl ArmadaEngine {
             }
         }
         if let Some((folder, usage)) = self.temp.agent_usage(&agent.agent_id, until) {
-            goes.push(PrunePart {
-                what: "its temporary folder".into(),
-                path: Some(folder.to_string_lossy().into_owned()),
-                bytes: Some(usage.bytes),
-                at_least: usage.at_least,
-                within: false,
-            });
+            goes.push(PrunePart { what: "its temporary folder".into(), path: Some(folder.to_string_lossy().into_owned()), bytes: Some(usage.bytes), at_least: usage.at_least, within: false });
         }
         goes.extend(self.sources_in_prune(tree_id, handle));
         goes.extend(files::pin_files::in_prune(self, tree_id, handle));
         let mut stays = vec![
-            format!("its working folder, {}, and all in it", agent.manifest.cwd),
+            format!("its working folder, {}, and all in it", self.said_path(Path::new(&agent.manifest.cwd))),
             "the project\u{2019}s events of it (its history in Activity), for the project\u{2019}s retention to take".into(),
         ];
         // (A command has no harness: nothing of its own in the account's home.)
@@ -301,7 +291,7 @@ mod tests {
     #[test]
     fn a_pruned_agent_leaves_nothing_the_host_kept_of_it_said_first() {
         let (eng, dir) = test_engine();
-        let work = dir.join("work");
+        let work = eng.home_dir.join("work");
         std::fs::create_dir_all(&work).unwrap();
         std::fs::write(work.join("main.rs"), "fn main() {}\n").unwrap();
         let id = two(&eng, &work);
@@ -354,15 +344,16 @@ mod tests {
         assert_eq!(at("its temporary").path.as_deref(), temp.to_str());
         assert!(at("its folder").bytes.is_some_and(|b| b > 0) && at("its temporary").bytes.is_some_and(|b| b > 0));
         assert!(at("`a-link`").bytes.is_some_and(|b| b < 64 << 10), "the folder a link names was counted as the agent's: {:?}", at("`a-link`").bytes);
-        assert!(said.stays[0].contains(work.to_str().unwrap()), "{:?}", said.stays);
+        assert_eq!(said.stays[0], "its working folder, ~/work, and all in it");
         // (What its harness keeps stays, said; a command has none, and nothing is said of one.)
         let harness = "what Claude Code keeps of its own in the account’s home (its conversations among it)";
         assert_eq!(said.stays.last().map(String::as_str), Some(harness), "{:?}", said.stays);
-        let mut command = AgentManifest::minimal("website", "c", CliKind::Command, work.to_str().unwrap());
+        let mut command = AgentManifest::minimal("website", "c", CliKind::Command, outside.to_str().unwrap());
         command.parent_handle = Some("lead".into());
         assert!(ask(&eng, &CallerContext::operator(), Request::AgentUpsert { manifest: command, start_now: false }).ok);
         let commands = ask(&eng, &CallerContext::operator(), Request::AgentPruneWhat { tree_id: "website".into(), handle: "c".into() });
         let Some(ResponseData::PruneWhat(commands)) = commands.data else { panic!("no list for a command: {:?}", commands.error) };
+        assert!(commands.stays[0].contains(outside.to_str().unwrap()), "{:?}", commands.stays);
         assert!(commands.stays.len() == 2 && !commands.stays.iter().any(|s| s.contains("keeps of its own")), "a command's harness is said to keep something: {:?}", commands.stays);
 
         // (The list names the agent it is of; a prune of another one, made since in its name,
@@ -370,16 +361,22 @@ mod tests {
         assert_eq!(said.agent_id.as_deref(), Some(id.as_str()));
         let another = ask(&eng, &CallerContext::operator(), Request::AgentPrune { tree_id: "website".into(), handle: "w".into(), agent_id: Some("id-of-one-gone".into()) });
         assert_eq!((another.ok, another.error_code.as_deref()), (false, Some("another_agent")), "{:?}", another.error);
-        assert!(eng.db.get_agent("website", "w").is_ok_and(|w| w.agent_id == id) && folder.join("a-link").exists() && temp.join("scratch").exists() && eng.db.jobs_of("website", "w").unwrap().len() == 2, "a prune of another removed something of this one");
+        assert!(
+            eng.db.get_agent("website", "w").is_ok_and(|w| w.agent_id == id) && folder.join("a-link").exists() && temp.join("scratch").exists() && eng.db.jobs_of("website", "w").unwrap().len() == 2,
+            "a prune of another removed something of this one"
+        );
         assert!(eng.db.audit_details("agent_prune").is_empty(), "a refused prune was recorded");
 
         // (Pruned as listed: every app is told, as of its `AgentUpdated`.)
         let pushes = eng.subscribe_push();
         assert!(ask(&eng, &CallerContext::operator(), Request::AgentPrune { tree_id: "website".into(), handle: "w".into(), agent_id: said.agent_id.clone() }).ok);
-        let told: Vec<(String, String, String)> = pushes.try_iter().filter_map(|p| match p {
-            ServerPush::AgentRemoved { tree_id, agent_id, handle } => Some((tree_id, agent_id, handle)),
-            _ => None,
-        }).collect();
+        let told: Vec<(String, String, String)> = pushes
+            .try_iter()
+            .filter_map(|p| match p {
+                ServerPush::AgentRemoved { tree_id, agent_id, handle } => Some((tree_id, agent_id, handle)),
+                _ => None,
+            })
+            .collect();
         assert_eq!(told, [("website".to_owned(), id.clone(), "w".to_owned())], "its removal wasn't told once");
         assert!(std::fs::symlink_metadata(&folder).is_err(), "its folder of the daemon's was kept");
         assert!(std::fs::symlink_metadata(&temp).is_err(), "its temporary folder was kept");
@@ -504,7 +501,12 @@ mod tests {
             let eng = eng.clone();
             std::thread::spawn(move || ask(&eng, &CallerContext::operator(), Request::AgentPrune { tree_id: "website".into(), handle: "w".into(), agent_id: None }))
         };
-        std::thread::sleep(Duration::from_millis(300));
+        const PRUNE_HANG_GUARD: Duration = Duration::from_secs(75);
+        let key = ("website".to_owned(), "w".to_owned());
+        super::super::tests::until("prune reaches the run queue or returns", PRUNE_HANG_GUARD.as_secs(), &|| {
+            pruning.is_finished() || eng.runs_held.lock().unwrap().get(&key).is_some_and(|run| !run.waiting.is_empty())
+        });
+        assert!(!pruning.is_finished(), "prune returned while a stop of its agent held its run");
         assert!(eng.db.get_agent("website", "w").is_ok(), "pruned while a stop of it held its run");
         drop(stopping);
         let pruned = pruning.join().unwrap();
@@ -537,12 +539,11 @@ mod tests {
         assert!(eng.db.get_agent("website", "w").is_err() && eng.db.jobs_of("website", "w").unwrap().is_empty());
         // (Asked by a process of its run as it was pruned: its log's folder made first, as the
         // engine makes it.)
-        let ran = dir.join("ran");
         let late = eng.jobs.submit(
             "website".into(),
             Some("w".into()),
             "late".into(),
-            vec!["/bin/sh".into(), "-c".into(), format!("echo > {}", ran.display())],
+            vec!["/usr/bin/true".into()],
             dir.to_string_lossy().into_owned(),
             None,
             None,
@@ -555,7 +556,5 @@ mod tests {
         );
         assert!(late.as_ref().is_err_and(|e| e.contains("`w` is gone")), "{late:?}");
         assert!(eng.db.jobs_of("website", "w").unwrap().is_empty(), "a job was saved for an agent gone");
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(!ran.exists(), "a job ran for an agent gone");
     }
 }

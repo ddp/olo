@@ -45,17 +45,8 @@ impl Daemon {
         let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
         // (Its socket where `env` says, in a folder of its own: `daemon` takes it from
         // `--sock`, not from the environment.)
-        let child = Command::new(exe)
-            .arg("daemon")
-            .arg("--sock")
-            .arg(dir.join("state/sock/armadad.sock"))
-            .env_clear()
-            .envs(env(&dir))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .unwrap();
+        let child =
+            Command::new(exe).arg("daemon").arg("--sock").arg(dir.join("state/sock/armadad.sock")).env_clear().envs(env(&dir)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log).spawn().unwrap();
         let daemon = Self { dir, child };
         until(30, "the daemon's socket", || daemon.sock().exists() && std::os::unix::net::UnixStream::connect(daemon.sock()).is_ok());
         daemon.project("t");
@@ -470,6 +461,20 @@ fn a_hold_and_a_job_outlive_the_daemons_update() {
 /// "the daemon closed the connection", exit 1, at any update in place.)
 #[test]
 fn an_update_to_a_build_that_takes_no_jobs_terminal_hangs_them_up_and_tells_their_end() {
+    // A sibling test can fork while this test writes a daemon copy. The
+    // child can inherit the writer and cause ETXTBSY when we start the copy.
+    const ISOLATED: &str = "OLO_HOLDS_DOWNGRADE_IN_CHILD";
+    if std::env::var_os(ISOLATED).is_none() {
+        let test = std::any::type_name_of_val(&an_update_to_a_build_that_takes_no_jobs_terminal_hangs_them_up_and_tells_their_end).rsplit("::").next().unwrap();
+        let child = Command::new(std::env::current_exe().expect("find the holds test binary"))
+            .args(["--exact", test, "--test-threads=1", "--nocapture"])
+            .env(ISOLATED, "1")
+            .output()
+            .expect("start the isolated downgrade test");
+        assert!(child.status.success(), "the isolated downgrade test exited with {}\n{}{}", child.status, String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr),);
+        return;
+    }
+
     let d = Daemon::start_from("downgrade", Some(()));
     let job = d.job(&["t", "long", "--", "sh", "-c", "echo before; sleep 60"]);
     until(10, "the job writing", || d.run(&["job", "log", &job]).1 == "before\n");
@@ -490,7 +495,12 @@ fn an_update_to_a_build_that_takes_no_jobs_terminal_hangs_them_up_and_tells_thei
     // (Waiting, its answer being read, as the daemon goes.)
     let (out_file, err_file) = (d.work().join("waiter.out"), d.work().join("waiter.err"));
     let mut waiter = d.oa(&["job", "wait", &job, "--timeout", "40"]).stdout(std::fs::File::create(&out_file).unwrap()).stderr(std::fs::File::create(&err_file).unwrap()).spawn().unwrap();
-    let reading = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/syscall")).ok().and_then(|s| s.split_whitespace().next()?.parse::<libc::c_long>().ok()).is_some_and(|call| call == libc::SYS_read || call == libc::SYS_recvfrom);
+    let reading = |pid: u32| {
+        std::fs::read_to_string(format!("/proc/{pid}/syscall"))
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse::<libc::c_long>().ok())
+            .is_some_and(|call| call == libc::SYS_read || call == libc::SYS_recvfrom)
+    };
     until(10, "oa job wait reading its answer", || reading(waiter.id()));
     // SAFETY: a signal to the daemon we started: its update in place.
     unsafe { libc::kill(d.child.id() as i32, libc::SIGURG) };

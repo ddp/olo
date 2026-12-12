@@ -61,7 +61,13 @@ impl ArmadaEngine {
             e => dbe(e),
         })?;
         let _ = self.db.record_audit(caller.user.as_ref(), "project_create", &tree_id, serde_json::json!({ "name": name, "folder": folder, "folder_made": made }));
-        self.person_acted_on_project(&tree_id, &by, &format!("made the project “{name}”, in {folder}"), serde_json::json!({ "did": "made", "name": name, "folder": folder, "folder_made": made }));
+        let shown_folder = self.said_path(std::path::Path::new(&folder));
+        self.person_acted_on_project(
+            &tree_id,
+            &by,
+            &format!("made the project “{name}”, in {shown_folder}"),
+            serde_json::json!({ "did": "made", "name": name, "folder": folder, "folder_made": made }),
+        );
         Ok(ResponseData::Project { tree_id, trees: self.projects_changed() })
     }
 
@@ -98,12 +104,7 @@ impl ArmadaEngine {
                 DbError::Exists(other) => name_taken(&other),
                 e => dbe(e),
             })?;
-        let _ = self.db.record_audit(
-            caller.user.as_ref(),
-            "project_edit",
-            tree_id,
-            serde_json::json!({ "name": name, "folder": folder.as_ref().map(|(f, _)| f), "folder_made": folder_made }),
-        );
+        let _ = self.db.record_audit(caller.user.as_ref(), "project_edit", tree_id, serde_json::json!({ "name": name, "folder": folder.as_ref().map(|(f, _)| f), "folder_made": folder_made }));
         // (Each change it made an item of People: a name or a folder given again as it was is
         // none.)
         let (old_name, old_folder) = was.unwrap_or_default();
@@ -111,7 +112,8 @@ impl ArmadaEngine {
             self.person_acted_on_project(tree_id, &by, &format!("renamed the project “{old_name}” to “{}”", now.name), serde_json::json!({ "did": "renamed", "from": old_name, "to": now.name }));
         }
         if now.root_cwd != old_folder {
-            let line = format!("changed the folder of the project “{}” to {}", now.name, now.root_cwd);
+            let shown_folder = self.said_path(std::path::Path::new(&now.root_cwd));
+            let line = format!("changed the folder of the project “{}” to {shown_folder}", now.name);
             self.person_acted_on_project(tree_id, &by, &line, serde_json::json!({ "did": "folder", "from": old_folder, "to": now.root_cwd, "folder_made": folder_made }));
         }
         Ok(ResponseData::Project { tree_id: tree_id.to_owned(), trees: self.projects_changed() })
@@ -165,7 +167,7 @@ impl ArmadaEngine {
     }
 
     /// `path` as a person reads it: `~/…` within the account's home.
-    fn said_path(&self, path: &std::path::Path) -> String {
+    pub(crate) fn said_path(&self, path: &std::path::Path) -> String {
         match path.strip_prefix(&self.home_dir) {
             Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
             Ok(rest) => format!("~/{}", rest.display()),
@@ -183,13 +185,9 @@ impl ArmadaEngine {
         if let Some(named) = crate::engine::access::named_lead(&tree, &agents).filter(|a| a.manifest.handle != handle) {
             return Some(named.clone());
         }
-        agents.into_iter().find(|a| {
-            a.manifest.handle != handle
-                && a.manifest.parent_handle.is_none()
-                && a.manifest.cli != CliKind::Command
-                && !a.lineage.is_fork
-                && a.manifest.role.as_deref() == Some("lead")
-        })
+        agents
+            .into_iter()
+            .find(|a| a.manifest.handle != handle && a.manifest.parent_handle.is_none() && a.manifest.cli != CliKind::Command && !a.lineage.is_fork && a.manifest.role.as_deref() == Some("lead"))
     }
 
     /// One lead a project: `manifest`, a lead (no parent, its role `lead`) not yet in its
@@ -239,7 +237,12 @@ impl ArmadaEngine {
             Ok(OldTerminals::None) => {}
             Ok(OldTerminals::Named) => {
                 tracing::info!("the tree of terminals opened with no project holds terminals: it is the project “Terminals” now");
-                let _ = self.db.record_audit(None, "project_named", OLD_TERMINALS, serde_json::json!({ "name": olo_armada_proto::project::OLD_TERMINALS_NAME, "why": "the app's tree of terminals opened with no project, holding terminals" }));
+                let _ = self.db.record_audit(
+                    None,
+                    "project_named",
+                    OLD_TERMINALS,
+                    serde_json::json!({ "name": olo_armada_proto::project::OLD_TERMINALS_NAME, "why": "the app's tree of terminals opened with no project, holding terminals" }),
+                );
                 if !at_start {
                     self.projects_changed();
                 }

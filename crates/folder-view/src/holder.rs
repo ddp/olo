@@ -29,6 +29,12 @@ pub enum JobKind {
     Delete,
 }
 
+/// Files offered to a pane whose holder copies them to another host.
+pub enum IncomingFiles {
+    Paths(Vec<PathBuf>),
+    Named { name: String, data: Vec<u8> },
+}
+
 /// What a folder view (or what it shares with the app) asks of the app.
 pub enum FolderAsk {
     /// A window said what it shows now ([`crate::publish`]).
@@ -36,11 +42,17 @@ pub enum FolderAsk {
     Closed(u64),
     /// A folder, in its window (brought forward, or opened); `from`: the
     /// folder of the window it was opened in, where its Back goes.
-    Open { path: PathBuf, from: Option<PathBuf> },
+    Open {
+        path: PathBuf,
+        from: Option<PathBuf>,
+    },
     /// A folder, in folder window `win` (it was opened there: a link found
     /// a folder as it was opened, `fs::open_files`); in a window of its
     /// own if that one's gone.
-    GoIn { win: u64, path: PathBuf },
+    GoIn {
+        win: u64,
+        path: PathBuf,
+    },
     /// Another window, always: on a folder, shown this way (None: as
     /// Preferences has it).
     NewWindow(PathBuf, Option<ViewMode>),
@@ -55,12 +67,33 @@ pub enum FolderAsk {
     GoTo(PathBuf),
     /// A name edited in place, taken (`win`: the folder window it was
     /// edited in, which selects it under its new name).
-    Rename { win: Option<u64>, path: PathBuf, name: String },
+    Rename {
+        win: Option<u64>,
+        path: PathBuf,
+        name: String,
+    },
     /// A file operation, run in the background.
-    Job { kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, origin: Option<u64> },
+    Job {
+        kind: JobKind,
+        sources: Vec<PathBuf>,
+        dest: Option<PathBuf>,
+        origin: Option<u64>,
+    },
+    /// A copy from this desktop, with the displayed location and exact drop
+    /// destination captured at the time of the paste or drop.
+    Incoming {
+        win: u64,
+        from: PathBuf,
+        dest: PathBuf,
+        files: IncomingFiles,
+    },
     /// A clipboard paste or content drop into a remote `rex://` folder, run as
     /// a tracked background job with live progress and Stop support (zero UI copy).
-    RemoteSave { dir: PathBuf, save: PendingRemoteSave, origin: Option<u64> },
+    RemoteSave {
+        dir: PathBuf,
+        save: PendingRemoteSave,
+        origin: Option<u64>,
+    },
     /// Made there and then (a new folder, a paste, links), under this name
     /// for Undo.
     Made(String, Vec<PathBuf>),

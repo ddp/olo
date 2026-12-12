@@ -977,6 +977,17 @@ impl Stage {
         self.draw_frame(RequestFrameOptions { force_render: true, started: false });
     }
 
+    /// For a screenshot requested by a test, submit any drawing the window still owes.
+    pub(crate) fn picture_ready(&self) -> bool {
+        let showing = self.showing.borrow();
+        if showing.commit.is_none() || showing.resized_at.is_some() || self.answering() {
+            return false;
+        }
+        let needs_draw = showing.dirty;
+        drop(showing);
+        !needs_draw || self.draw_frame(RequestFrameOptions { force_render: false, started: false })
+    }
+
     /// Draws a frame if there's anything new to show. Whether it drew.
     fn frame(&self, options: RequestFrameOptions) -> bool {
         if self.closed.get() {
@@ -1552,7 +1563,9 @@ mod tests {
         let mut scene = Scene::recording();
         assemble(commit, &FxHashMap::default(), &mut scene, parts);
         let inside = |r: &Bounds<ScaledPixels>, x: f32, y: f32| x >= r.left().0 && x < r.right().0 && y >= r.top().0 && y < r.bottom().0;
-        let whole = |r: &Bounds<ScaledPixels>| Bounds::from_corners(point(ScaledPixels(r.left().0.floor()), ScaledPixels(r.top().0.floor())), point(ScaledPixels(r.right().0.ceil()), ScaledPixels(r.bottom().0.ceil())));
+        let whole = |r: &Bounds<ScaledPixels>| {
+            Bounds::from_corners(point(ScaledPixels(r.left().0.floor()), ScaledPixels(r.top().0.floor())), point(ScaledPixels(r.right().0.ceil()), ScaledPixels(r.bottom().0.ceil())))
+        };
         let parts: Option<Vec<Bounds<ScaledPixels>>> = parts.map(|p| p.iter().map(whole).collect());
         let bits = |c: Hsla| [c.h.to_bits(), c.s.to_bits(), c.l.to_bits(), c.a.to_bits()];
         for (i, pixel) in pixels.iter_mut().enumerate() {

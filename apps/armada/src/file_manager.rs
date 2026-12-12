@@ -57,7 +57,7 @@ const OPENED_FRESH: Duration = Duration::from_secs(60);
 
 /// What a copy leaves of the room on its file system, at least: one that would leave less
 /// isn't made.
-const ROOM_KEPT: u64 = 512 * 1024 * 1024;
+const ROOM_KEPT: u64 = olo_armada_proto::files::home_upload::ROOM_KEPT;
 
 /// A file manager of the app's: a host's home in a folder view, shown where a terminal
 /// shows, as a row of its own in the side list.
@@ -94,14 +94,35 @@ impl FileManager {
     /// A file manager of `host`'s (named `label`, its account's home `home`), at `path`
     /// (in its home), shown as `kept` says where it was kept; its view's asks to `to`.
     #[allow(clippy::too_many_arguments)]
-    pub fn new<V: olo_kit::View>(to: &olo_kit::Messenger<Told>, host: &str, label: &str, home: &str, path: PathBuf, view: ViewMode, hidden: bool, kept: Option<SavedFolder>, cx: &mut olo_kit::Cx<V>) -> FileManager {
+    pub fn new<V: olo_kit::View>(
+        to: &olo_kit::Messenger<Told>,
+        host: &str,
+        label: &str,
+        home: &str,
+        path: PathBuf,
+        view: ViewMode,
+        hidden: bool,
+        kept: Option<SavedFolder>,
+        cx: &mut olo_kit::Cx<V>,
+    ) -> FileManager {
         let id = new_view_id(to);
-        let pane = InPane { within: home_of(host), within_full: home.to_owned(), changes: false, host: label.to_owned() };
+        let pane = InPane { within: home_of(host), within_full: home.to_owned(), changes: false, incoming_files: false, host: label.to_owned() };
         let (sort, location, selected) = kept.as_ref().map_or((None, None, Vec::new()), |f| (f.own_sort.then_some(f.sort), f.location_path(), f.selected_paths()));
         let place = place_of(location.as_deref().unwrap_or(&path));
         let kept = kept.or_else(|| {
             let sort = (olo_folder_view::model::SortKey::Name, true);
-            Some(SavedFolder { path: path.clone(), path_bytes: None, location: None, location_bytes: None, size: (0, 0), view, sort, own_sort: false, selected: Vec::new(), selected_bytes: Vec::new() })
+            Some(SavedFolder {
+                path: path.clone(),
+                path_bytes: None,
+                location: None,
+                location_bytes: None,
+                size: (0, 0),
+                view,
+                sort,
+                own_sort: false,
+                selected: Vec::new(),
+                selected_bytes: Vec::new(),
+            })
         });
         let view = cx.new_view(move |cx| {
             let mut w = FolderWin::in_pane(id, path, view, hidden, pane, cx);
@@ -175,7 +196,7 @@ fn windows() -> &'static Mutex<Windows> {
 /// The view an ask is of, where it names one.
 fn view_of(ask: &FolderAsk) -> Option<u64> {
     match ask {
-        FolderAsk::Told(id) | FolderAsk::Closed(id) | FolderAsk::QuickLook(id) | FolderAsk::Look(id, _) | FolderAsk::GoIn { win: id, .. } => Some(*id),
+        FolderAsk::Told(id) | FolderAsk::Closed(id) | FolderAsk::QuickLook(id) | FolderAsk::Look(id, _) | FolderAsk::GoIn { win: id, .. } | FolderAsk::Incoming { win: id, .. } => Some(*id),
         _ => None,
     }
 }
@@ -992,7 +1013,14 @@ mod tests {
                                 Some(&(_, at, 0, bytes, _)) => Said::Info {
                                     id,
                                     path: at.into(),
-                                    item: Some(FolderItem { name: path.clone(), kind: ItemKind::Out, mode: 0o120777, link: Some("/etc/passwd".into()), size: bytes.len() as u64, ..FolderItem::default() }),
+                                    item: Some(FolderItem {
+                                        name: path.clone(),
+                                        kind: ItemKind::Out,
+                                        mode: 0o120777,
+                                        link: Some("/etc/passwd".into()),
+                                        size: bytes.len() as u64,
+                                        ..FolderItem::default()
+                                    }),
                                 },
                                 Some(&(_, at, mode, bytes, _)) => Said::Info {
                                     id,
@@ -1047,7 +1075,8 @@ mod tests {
         assert_eq!(std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(copy.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
 
-        for (path, why) in [("run", "a program on a host isn’t run from here"), ("build.sh", "a program on a host isn’t run from here"), ("away", "Only your home on this host can be shown here.")] {
+        for (path, why) in [("run", "a program on a host isn’t run from here"), ("build.sh", "a program on a host isn’t run from here"), ("away", "Only your home on this host can be shown here.")]
+        {
             assert_eq!(open(path), Err(why.to_owned()), "{path}");
         }
         assert!(open("bent.txt").is_err_and(|e| e.contains("SHA-256")), "a copy that isn't what the host sent was kept");

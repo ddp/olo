@@ -33,6 +33,8 @@ pub struct PointerMoveSurfaceGrab<BackendData: Backend + 'static> {
     pub start_data: PointerGrabStartData<AnvilState<BackendData>>,
     pub window: WindowElement,
     pub initial_window_location: Point<i32, Logical>,
+    /// The last pointer position, independent of where the window has drawn.
+    pub last_location: Point<f64, Logical>,
     /// Another window of its app it is over, and where (`window_drop`):
     /// its app is told, and told where it is let go.
     pub over: Option<(WindowElement, Point<f64, Logical>)>,
@@ -60,6 +62,7 @@ impl<BackendData: Backend> PointerGrab<AnvilState<BackendData>> for PointerMoveS
     ) {
         // While the grab is active, no client has pointer focus
         handle.motion(data, None, event);
+        self.last_location = event.location;
 
         let delta = event.location - self.start_data.location;
         if !self.started {
@@ -217,9 +220,7 @@ impl<BackendData: Backend> PointerGrab<AnvilState<BackendData>> for PointerMoveS
             crate::window_drop::tell(&self.window, Some((&onto, at)), true);
         }
         self.window.meta().ghost.set(false);
-        // Where the pointer (or finger) let go of it.
-        let moved = data.space.element_location(&self.window).map(|at| at - self.initial_window_location).unwrap_or_default();
-        data.auto_dropped(&self.window, self.start_data.location + moved.to_f64());
+        data.auto_dropped(&self.window, self.last_location);
     }
 }
 
@@ -227,6 +228,8 @@ pub struct TouchMoveSurfaceGrab<BackendData: Backend + 'static> {
     pub start_data: TouchGrabStartData<AnvilState<BackendData>>,
     pub window: WindowElement,
     pub initial_window_location: Point<i32, Logical>,
+    /// The last position of the finger that started the move.
+    pub last_location: Point<f64, Logical>,
     /// The finger has gone `TOUCH_MOVE_AFTER` from where it touched.
     pub started: bool,
     /// The touch was taken away (a gesture began, the screen went): the
@@ -264,6 +267,7 @@ impl<BackendData: Backend> TouchGrab<AnvilState<BackendData>> for TouchMoveSurfa
             return;
         }
 
+        self.last_location = event.location;
         let delta = event.location - self.start_data.location;
         if !self.started {
             if !past(delta, TOUCH_MOVE_AFTER) {
@@ -332,9 +336,8 @@ impl<BackendData: Backend> TouchGrab<AnvilState<BackendData>> for TouchMoveSurfa
         if data.snap_end(&self.window, how) {
             return;
         }
-        // Where the pointer (or finger) let go of it.
-        let moved = data.space.element_location(&self.window).map(|at| at - self.initial_window_location).unwrap_or_default();
-        data.auto_dropped(&self.window, self.start_data.location + moved.to_f64());
+        let at = if self.cancelled { self.start_data.location } else { self.last_location };
+        data.auto_dropped(&self.window, at);
     }
 }
 
@@ -443,21 +446,26 @@ fn end_resize<BackendData: Backend>(
     if !data.drag_in_rounds() {
         xdg.send_pending_configure();
     }
-    if edges.intersects(ResizeEdge::TOP_LEFT) {
+    let mut anchored_at = data.space.element_location(window);
+    if edges.intersects(ResizeEdge::TOP_LEFT)
+        && let Some(location) = anchored_at.as_mut()
+    {
         let geometry = window.0.geometry();
-        let mut location = data.space.element_location(window).unwrap();
         if edges.intersects(ResizeEdge::LEFT) {
             location.x = initial.0.x + (initial.1.w - geometry.size.w);
         }
         if edges.intersects(ResizeEdge::TOP) {
             location.y = initial.0.y + (initial.1.h - geometry.size.h);
         }
-        data.space.map_element(window.clone(), location, true);
+        data.space.map_element(window.clone(), *location, true);
     }
     with_states(&window.wl_surface().unwrap(), |states| {
         let mut data = states.data_map.get::<RefCell<SurfaceData>>().unwrap().borrow_mut();
-        if let ResizeState::Resizing(resize_data) = data.resize_state {
-            data.resize_state = ResizeState::WaitingForFinalAck(resize_data, serial);
+        if let ResizeState::Resizing(resize) = data.resize_state {
+            data.resize_state = match anchored_at {
+                Some(location) => ResizeState::WaitingForFinalAck(ReleasedResize { resize, location }, serial),
+                None => ResizeState::NotResizing,
+            };
         } else {
             panic!("invalid resize state: {:?}", data.resize_state);
         }
@@ -475,6 +483,14 @@ pub struct ResizeData {
     pub initial_window_size: Size<i32, Logical>,
 }
 
+/// A released resize can place a late buffer while the window stays
+/// where the resize last put it.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct ReleasedResize {
+    pub resize: ResizeData,
+    pub location: Point<i32, Logical>,
+}
+
 /// State of the resize operation.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Default)]
 pub enum ResizeState {
@@ -484,9 +500,9 @@ pub enum ResizeState {
     /// The surface is currently being resized.
     Resizing(ResizeData),
     /// The resize has finished, and the surface needs to ack the final configure.
-    WaitingForFinalAck(ResizeData, Serial),
+    WaitingForFinalAck(ReleasedResize, Serial),
     /// The resize has finished, and the surface needs to commit its final state.
-    WaitingForCommit(ResizeData),
+    WaitingForCommit(ReleasedResize),
 }
 
 pub struct PointerResizeSurfaceGrab<BackendData: Backend + 'static> {

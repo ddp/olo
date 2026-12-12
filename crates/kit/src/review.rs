@@ -13,7 +13,7 @@ use crate::app::Frame;
 use olo_interface::{Bounds, Painter, Pixels, WindowCx};
 use olo_kit_base::{
     commands::WindowReview,
-    layout_review::{self as checks, Control, CutText, Fill, Icon, Parts, Text},
+    layout_review::{self as checks, Control, CutText, FieldCut, Fill, Icon, Parts, Text},
 };
 
 /// A window the review leaves out (a menu showing: not a window's
@@ -123,6 +123,9 @@ pub(crate) fn text(g: &mut Painter, rect: Bounds<Pixels>, baseline: Pixels, text
         if label.is_empty() {
             return;
         }
+        if crate::words::auditing() && r.intersect(clip).is_positive() {
+            parts.word_samples.push((r.intersect(clip), text.to_owned()));
+        }
         // Text a clip cuts: scrolled out of sight, or cut off (the
         // checks tell which by the scroll views).
         if !clip.expand(SAME).contains_rect(r) {
@@ -151,6 +154,20 @@ pub(crate) fn cut_name(g: &mut Painter, rect: Bounds<Pixels>, label: &str) {
         let r = kb(rect);
         let label: String = label.chars().take(28).collect();
         parts.cut_texts.push(CutText { rect: r, clip: r, label, named: true });
+    });
+}
+
+/// A field's idle value needs more room. Record the field name and its
+/// widths so the review never needs the value.
+pub(crate) fn field_cut(g: &mut Painter, bounds: Bounds<Pixels>, name: &str, value_width: Pixels) {
+    if !recording(g) {
+        return;
+    }
+    with_parts(g, |parts, clip| {
+        let rect = kb(bounds);
+        if clip.expand(SAME).contains_rect(rect) {
+            parts.field_cuts.push(FieldCut { name: name.to_owned(), rect, value_width: f32::from(value_width) });
+        }
     });
 }
 
@@ -232,9 +249,12 @@ pub fn pane(g: &mut Painter, b: Bounds<Pixels>) {
     });
 }
 
-/// `b` is a control's frame, round its agent rect (a text field's well):
-/// what the eye goes by in a row of controls.
+/// `b` is a control's painted frame around its agent rect, such as a text
+/// field's well or a default button's ring.
 pub fn frame(g: &mut Painter, b: Bounds<Pixels>) {
+    if !recording(g) {
+        return;
+    }
     with_parts(g, |parts, clip| {
         if let Some(r) = shown(b, clip) {
             parts.frames.push(r);
@@ -285,9 +305,9 @@ pub(crate) fn review_window(cx: &mut WindowCx, dark: bool) -> (WindowReview, (f3
     // to draw.)
     let size = cx.viewport_size();
     let whole = kb(Bounds { origin: Default::default(), size });
-    parts.controls = cx
-        .agent_nodes()
-        .into_iter()
+    let nodes = cx.agent_nodes();
+    parts.controls = nodes
+        .iter()
         .map(|n| Control {
             rect: kb(n.bounds),
             clip: n.clip.map_or(whole, kb),
@@ -305,6 +325,54 @@ pub(crate) fn review_window(cx: &mut WindowCx, dark: bool) -> (WindowReview, (f3
     let (w, h) = (f32::from(size.width), f32::from(size.height));
     let scale = cx.scale_factor();
     let mut findings = checks::review(&parts, w, h, scale);
+    if crate::words::auditing() {
+        let mut full = cx.cut_texts().into_iter().map(|(rect, text)| (kb(rect), text.to_string(), false)).collect::<Vec<_>>();
+        // Paragraphs are painted by the Interface Kit. Read their visible
+        // Label nodes, and the full value of a labelled pop-up.
+        full.extend(nodes.iter().filter_map(|n| {
+            let text = match n.role {
+                "Label" | "Heading" => n.name.as_ref()?,
+                "ComboBox" => n.value.as_ref()?,
+                _ => return None,
+            };
+            let rect = kb(n.bounds).intersect(n.clip.map_or(whole, kb));
+            rect.is_positive().then(|| (rect, text.to_string(), false))
+        }));
+        if !cx.window_state::<NotReviewed>().0 {
+            full.push((whole, cx.window_title().to_string(), true));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let area = |n: &olo_interface::agent::Node| f32::from(n.bounds.size.width) * f32::from(n.bounds.size.height);
+        let words = std::mem::take(&mut parts.word_samples).into_iter().map(|(rect, text)| (rect, text, false));
+        for (rect, text, title) in full.into_iter().chain(words) {
+            let at = rect.center();
+            let node = (!title).then(|| nodes.iter().filter(|n| kb(n.bounds).contains(at)).min_by(|a, b| area(a).total_cmp(&area(b)))).flatten();
+            // A field's contents belong to the person. Its empty hint can
+            // still be reviewed because it has no entered value.
+            if node.is_some_and(|n| matches!(n.role, "TextInput" | "PasswordInput" | "Terminal") && n.value.as_ref().is_some_and(|value| !value.is_empty())) {
+                continue;
+            }
+            let text = text.trim();
+            let Some(audit) = crate::words::audit(text) else { continue };
+            let role = if title { "Window title" } else { node.map_or("Label", |n| n.role) };
+            if !seen.insert((role, text.to_owned())) {
+                continue;
+            }
+            findings.push(olo_kit_base::review::Finding {
+                level: olo_kit_base::review::Level::Review,
+                kind: match audit {
+                    crate::words::Audit::English => "words-english",
+                    crate::words::Audit::Unchecked => "words-unchecked",
+                }
+                .to_owned(),
+                text: format!("{role} {text:?}"),
+                x: rect.min.x,
+                y: rect.min.y,
+                width: rect.width(),
+                height: rect.height(),
+            });
+        }
+    }
     // Its menus kept current, so an item is on or off as things are
     // when it's chosen or its keys pressed, not as they were when the
     // window last said its body.
@@ -332,4 +400,42 @@ pub(crate) fn review_window(cx: &mut WindowCx, dark: bool) -> (WindowReview, (f3
     let fit = (checks::overflow_depth(&parts, scale), checks::bottom_slack(&parts, w, h));
     let resizing = cx.commit_is_held() || (cx.resize_pending() && !cx.held_state().held() && cx.root_view::<Frame>().is_some_and(Frame::awaiting_fit));
     (WindowReview { title: cx.window_title().to_string(), width: w as u32, height: h as u32, scale, dark, layer: None, surface: cx.surface_id(), resizing, menu: false, findings }, fit)
+}
+
+#[cfg(all(test, feature = "lint"))]
+mod tests {
+    use super::*;
+    use crate::{
+        Child, Cx, Element, IntoElement as _, ParentElement as _, Styled as _, View, WindowOptions, div, open_window,
+        widgets::{Button, TextField},
+    };
+
+    #[test]
+    fn ui_lint_words_checks_shown_copy_and_leaves_field_data_alone() {
+        let _lint = crate::lint::Lint::new();
+        if !crate::words::auditing() || crate::words::current().code != "de" {
+            return;
+        }
+        struct Copy {
+            field: Child<TextField>,
+        }
+        impl View for Copy {
+            type Message = ();
+            fn body(&mut self, _: &mut Cx<Self>) -> Element {
+                div().flex().flex_col().child(Button::new("Display")).child(&self.field).into_element()
+            }
+        }
+
+        let window = open_window(WindowOptions::new("Display".to_owned(), 280.0, 140.0), |cx| {
+            let field = cx.new_view(|cx| {
+                let mut field = TextField::new().name("Name");
+                field.set_text("Display", cx);
+                field
+            });
+            Copy { field }
+        });
+        let found = crate::lint::on(&window, |cx| review_window(cx, false).0.findings).expect("the window's review");
+        assert_eq!(found.iter().filter(|f| f.kind == "words-english").map(|f| f.text.as_str()).collect::<Vec<_>>(), ["Window title \"Display\""], "{found:?}");
+        window.close();
+    }
 }

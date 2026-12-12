@@ -281,11 +281,13 @@ dependencies = [
  "cosmic-text",
  "drm-ffi 0.9.1",
  "fast_image_resize",
+ "getrandom 0.3.4",
  "half",
  "image",
  "input",
  "libc",
  "mlua",
+ "olo-boot-gpu",
  "olo-color",
  "olo-crash",
  "olo-hvif",
@@ -304,12 +306,14 @@ dependencies = [
  "signal-hook 0.3.18",
  "smithay",
  "smithay-drm-extras",
+ "tempfile",
  "thiserror 1.0.69",
  "tiny-skia 0.12.0",
  "tracing",
  "tracing-subscriber",
  "wayland-client",
  "wayland-protocols 0.32.13",
+ "wayland-protocols-wlr",
  "wayland-scanner",
  "xkbcommon 0.8.0",
  "zeroize",
@@ -1111,6 +1115,7 @@ dependencies = [
  "objc2-metal",
  "objc2-quartz-core",
  "objc2-ui-kit",
+ "olo-boot-gpu",
  "once_cell",
  "raw-window-handle",
  "serde_json",
@@ -7359,6 +7364,7 @@ dependencies = [
  "olo-rex-link-carried",
  "olo-rex-term",
  "olo-rex-vt",
+ "olo-screen-fill-wire",
  "olo-screen-pane",
  "olo-sync",
  "olo-theme",
@@ -7388,9 +7394,11 @@ dependencies = [
  "jiff",
  "libc",
  "olo-agent-screen",
+ "olo-armada-elevation-wire",
  "olo-armada-proto",
  "olo-armada-pty",
  "olo-rex-vt",
+ "olo-screen-fill-wire",
  "olo-ssh-sign",
  "olo-sync",
  "olo-watch",
@@ -7405,11 +7413,26 @@ dependencies = [
 ]
 
 [[package]]
-name = "olo-armada-proto"
+name = "olo-armada-elevation-wire"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "olo-armada-host-identity",
+]
+
+[[package]]
+name = "olo-armada-host-identity"
+version = "0.1.0"
+
+[[package]]
+name = "olo-armada-proto"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "libc",
+ "olo-armada-host-identity",
  "olo-protocol",
+ "olo-screen-fill-wire",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -7447,6 +7470,7 @@ dependencies = [
  "olo-crash",
  "olo-pqc",
  "olo-pty",
+ "olo-screen-fill-wire",
  "olo-sync",
  "quinn",
  "rustls",
@@ -7470,6 +7494,13 @@ dependencies = [
  "olo-crash",
  "olo-kmod",
  "olo-net",
+]
+
+[[package]]
+name = "olo-boot-gpu"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]
@@ -7613,6 +7644,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "tempfile",
  "tracing",
  "ureq",
  "zbus",
@@ -7806,6 +7838,7 @@ dependencies = [
  "libc",
  "liblzma",
  "memchr",
+ "olo-boot-gpu",
  "olo-chime",
  "olo-crash",
  "olo-fido",
@@ -7825,6 +7858,7 @@ dependencies = [
  "sha2 0.11.1",
  "ssh-key",
  "tar",
+ "tempfile",
  "toml_edit",
  "tracing",
  "ureq",
@@ -8270,6 +8304,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "memchr",
+ "olo-boot-gpu",
  "olo-protocol",
  "olo-sync",
  "olo-watch",
@@ -8277,6 +8312,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spellbook",
+ "tempfile",
  "tracing",
  "wayland-client",
  "wayland-protocols 0.32.13",
@@ -8616,6 +8652,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "libc",
+ "olo-armada-proto",
  "olo-crash",
  "olo-kit",
  "olo-system",
@@ -8788,11 +8825,13 @@ name = "olo-protocol"
 version = "0.1.0"
 dependencies = [
  "olo-color",
+ "olo-screen-fill-wire",
  "olo-theme",
  "olo-xdg",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
@@ -8809,6 +8848,7 @@ dependencies = [
  "olo-crash",
  "olo-net",
  "olo-pqc",
+ "olo-protocol",
  "rustls",
  "serde",
  "serde_json",
@@ -9034,10 +9074,12 @@ name = "olo-screen"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "olo-armada-core",
  "olo-crash",
  "olo-kit",
  "olo-preview",
  "olo-protocol",
+ "olo-screen-fill-wire",
  "olo-screen-pane",
  "olo-sync",
  "olo-theme",
@@ -9048,14 +9090,24 @@ dependencies = [
  "serde_json",
  "tracing",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]
 name = "olo-screen-codec"
 version = "0.1.0"
 dependencies = [
+ "rustix 1.1.5",
  "serde",
  "zstd 0.14.3",
+]
+
+[[package]]
+name = "olo-screen-fill-wire"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -9072,6 +9124,7 @@ dependencies = [
  "olo-protocol",
  "olo-rex-link",
  "olo-screen-codec",
+ "olo-screen-fill-wire",
  "olo-sync",
  "olo-theme",
  "olo-video",
@@ -9356,6 +9409,7 @@ dependencies = [
  "libloading",
  "num-bigint 0.4.8",
  "nvml-wrapper",
+ "olo-boot-gpu",
  "olo-color",
  "olo-crash",
  "olo-kmod",
@@ -9737,6 +9791,7 @@ dependencies = [
  "olo-theme",
  "png 0.18.1",
  "resvg",
+ "tempfile",
  "tracing",
  "zbus",
 ]

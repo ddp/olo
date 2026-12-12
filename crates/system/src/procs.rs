@@ -379,8 +379,9 @@ pub fn gpu_clients(gpus: &[crate::gpu_load::Probe], pids: &[(i32, String)], befo
         let crate::gpu_load::Kind::Nvidia { bus } = &g.kind else { continue };
         // (Asleep, or idle when last asked: its users aren't asked for,
         // which would keep it awake.)
-        // (Busy when last asked, which only an awake card is; and awake
-        // and well still: `askable`.)
+        // (Busy when last asked, which only an awake card is, or one its
+        // driver never powers down, whose idle holders of memory are
+        // then listed too; and awake and well still: `askable`.)
         if !crate::gpu_load::nvidia_busy(bus) || !crate::gpu_load::askable(&g.device) {
             continue;
         }
@@ -682,5 +683,38 @@ mod timing {
         let t = Instant::now();
         let _ = users();
         eprintln!("users: {:?}", t.elapsed());
+        // The GPUs: NVIDIA's figures (its library asked), then who uses
+        // each (run it beside a program holding the card's memory and
+        // doing nothing: it is listed where the card is never powered
+        // down, `gpu_load::kept_awake`).
+        let gpus = crate::gpu_load::find();
+        let t = Instant::now();
+        for g in &gpus {
+            if let crate::gpu_load::Kind::Nvidia { bus } = &g.kind {
+                let now = crate::gpu_load::nvidia_now(&g.device, bus);
+                eprintln!(
+                    "{}: kept awake {}, {} MiB used, as busy as {:.0}%",
+                    g.name,
+                    crate::gpu_load::kept_awake(&g.device),
+                    now.map_or(0, |n| n.memory_used >> 20),
+                    now.map_or(f64::NAN, |n| n.total())
+                );
+            }
+        }
+        eprintln!("NVIDIA's figures, its library started: {:?}", t.elapsed());
+        let t = Instant::now();
+        for g in &gpus {
+            if let crate::gpu_load::Kind::Nvidia { bus } = &g.kind {
+                let _ = crate::gpu_load::nvidia_now(&g.device, bus);
+            }
+        }
+        eprintln!("NVIDIA's figures, again: {:?}", t.elapsed());
+        let pids: Vec<(i32, String)> = list.iter().map(|p| (p.pid, p.name.clone())).collect();
+        let t = Instant::now();
+        let (clients, _) = gpu_clients(&gpus, &pids, &HashMap::new(), 1.0);
+        eprintln!("the GPUs' users: {:?} ({} of them)", t.elapsed(), clients.len());
+        for c in &clients {
+            eprintln!("  {} ({}) on GPU {}: {} MiB, busy {:?}", c.name, c.pid, c.gpu, c.memory >> 20, c.busy);
+        }
     }
 }

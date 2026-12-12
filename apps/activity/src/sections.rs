@@ -989,7 +989,7 @@ fn gpu(app: &Activity, me: &Me, area: f32, inner: f32, cx: &Cx<Activity>) -> Vec
     for (i, g) in sys.gpus.iter().enumerate() {
         let k = |what: &str| format!("{}-{what}", g.prefix);
         let (busy, media, jobs, power, memory, freq, temp) = (k("busy"), k("media"), k("jobs"), k("power"), k("memory"), k("freq"), k("temp"));
-        let (render, encode, decode) = (k("render"), k("encode"), k("decode"));
+        let (render, encode, decode, fan) = (k("render"), k("encode"), k("decode"), k("fan"));
         // Its engines apart where it has several (the figure is the
         // busiest of them): Intel's render and media, NVIDIA's graphics,
         // encoder and decoder.
@@ -1004,7 +1004,13 @@ fn gpu(app: &Activity, me: &Me, area: f32, inner: f32, cx: &Cx<Activity>) -> Vec
         }
         let mut items = legend_items(app, &p, &keys, &names);
         items.extend(legend_items(app, &p, &[&jobs], &["Jobs"]));
-        let state = if g.asleep { " · asleep: nothing is using it" } else { "" };
+        let state = if g.asleep {
+            " · asleep: nothing is using it".to_owned()
+        } else if g.slowed.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", g.slowed)
+        };
         out.push(
             named_card(format!("gpu-{i}"), g.name.clone(), "GPU", Some(value(app, &busy)), format!("{} driver{state}", g.driver), inner)
                 .child(graph(app, if i == 0 { Some(me) } else { None }, &keys, Some(100.0), GRAPH + 40.0, cx))
@@ -1017,7 +1023,7 @@ fn gpu(app: &Activity, me: &Me, area: f32, inner: f32, cx: &Cx<Activity>) -> Vec
             pair.push(
                 Card::new(SharedString::from(power.clone()), "Power")
                     .figure(value(app, &power))
-                    .caption("What it draws")
+                    .caption(if g.watts_limit > 0.0 { olo_kit::tr!("of {} it may draw", Unit::Watts.format(g.watts_limit)) } else { olo_kit::tr!("What it draws").to_owned() })
                     .child(graph(app, None, &[&power], None, GRAPH * 0.8 + 16.0, cx))
                     .into_any_element(),
             );
@@ -1034,7 +1040,10 @@ fn gpu(app: &Activity, me: &Me, area: f32, inner: f32, cx: &Cx<Activity>) -> Vec
             pair.push(
                 Card::new(SharedString::from(freq.clone()), "Clock")
                     .figure(value(app, &freq))
-                    .caption("How fast it runs now")
+                    .caption(match g.pstate {
+                        Some(state) => olo_kit::tr!("How fast it runs now · performance state P{}", state),
+                        None => olo_kit::tr!("How fast it runs now").to_owned(),
+                    })
                     .child(graph(app, None, &[&freq], None, GRAPH * 0.8 + 16.0, cx))
                     .into_any_element(),
             );
@@ -1045,6 +1054,17 @@ fn gpu(app: &Activity, me: &Me, area: f32, inner: f32, cx: &Cx<Activity>) -> Vec
                     .figure(value(app, &temp))
                     .caption("Its own sensor")
                     .child(graph(app, None, &[&temp], None, GRAPH * 0.8 + 16.0, cx))
+                    .into_any_element(),
+            );
+        }
+        // (A card with fans of its own: a desktop's. One that says
+        // nothing of them has no figure, and no card for it.)
+        if app.latest(&fan).is_some() {
+            pair.push(
+                Card::new(SharedString::from(fan.clone()), "Fan")
+                    .figure(value(app, &fan))
+                    .caption("Of its full speed")
+                    .child(graph(app, None, &[&fan], Some(100.0), GRAPH * 0.8 + 16.0, cx))
                     .into_any_element(),
             );
         }

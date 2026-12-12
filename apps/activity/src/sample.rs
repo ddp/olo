@@ -170,6 +170,15 @@ pub struct Gpu {
     /// Asleep (runtime-suspended): nothing is using it, and it isn't asked.
     #[serde(default)]
     pub asleep: bool,
+    /// The most it is let draw, in watts (NVIDIA's); 0 where it doesn't say.
+    #[serde(default)]
+    pub watts_limit: f64,
+    /// Its performance state (NVIDIA's: P0, the fastest, to P15).
+    #[serde(default)]
+    pub pstate: Option<u8>,
+    /// What slows it now ("slowed: too hot"), if anything does.
+    #[serde(default)]
+    pub slowed: String,
 }
 
 /// A cpufreq policy: cores that change frequency together (a cluster:
@@ -545,6 +554,7 @@ fn probe() -> Probe {
                 add(&format!("{x}-power"), &label("power"), Unit::Watts, Hue::Orange, None, Group::Gpu);
                 add(&format!("{x}-temp"), &label("temperature"), Unit::Celsius, Hue::Red, None, Group::Gpu);
                 add(&format!("{x}-freq"), &label("clock"), Unit::Megahertz, Hue::Blue, None, Group::Gpu);
+                add(&format!("{x}-fan"), &label("fan"), Unit::Percent, Hue::Teal, Some(100.0), Group::Gpu);
             }
             Kind::Amd => {}
         }
@@ -1080,6 +1090,7 @@ fn system(probe: &Probe, mi: &str, static_disks: &[Disk], disk_rates: &HashMap<S
         use crate::gpus::Kind;
         let asleep = crate::gpus::asleep(&g.device);
         let (mut used, mut limit, mut jobs) = (0, 0, 0);
+        let (mut watts_limit, mut pstate, mut slowed) = (0.0, None, String::new());
         match &g.kind {
             Kind::Agx => {
                 let mem = read(g.device.join("gpu_memory"));
@@ -1091,6 +1102,7 @@ fn system(probe: &Probe, mi: &str, static_disks: &[Disk], disk_rates: &HashMap<S
             Kind::Nvidia { bus } => {
                 if let Some(n) = crate::gpus::nvidia_now(&g.device, bus) {
                     (used, limit) = (n.memory_used, n.memory_total);
+                    (watts_limit, pstate, slowed) = (n.watts_limit, n.pstate, n.slowed.map(|s| s.said().to_owned()).unwrap_or_default());
                 }
             }
             Kind::Xe { .. } => {}
@@ -1100,7 +1112,7 @@ fn system(probe: &Probe, mi: &str, static_disks: &[Disk], disk_rates: &HashMap<S
             (Kind::Agx, Some(chip)) => olo_kit::tr!("Apple {} GPU", chip),
             _ => g.name.clone(),
         };
-        s.gpus.push(Gpu { prefix: g.prefix.clone(), name, driver: g.driver.clone(), memory_used: used, memory_limit: limit, jobs, asleep });
+        s.gpus.push(Gpu { prefix: g.prefix.clone(), name, driver: g.driver.clone(), memory_used: used, memory_limit: limit, jobs, asleep, watts_limit, pstate, slowed });
     }
     s.cooling = cooling();
     s.tunables = TUNABLES.iter().map(|(k, _)| ((*k).to_owned(), read(sysctl_path(k)).trim().to_owned())).filter(|(_, v)| !v.is_empty()).collect();
@@ -1350,9 +1362,9 @@ pub fn start(control: Control, send_sources: impl FnOnce(Vec<Source>) + Send + '
                             values.push(render.map_or(f64::NAN, |gt| crate::gpus::xe_mhz(gt)));
                         }
                         Kind::Nvidia { bus } => match crate::gpus::nvidia_now(&g.device, bus) {
-                            Some(n) => values.extend([n.total(), n.busy, n.encode, n.decode, n.watts, n.celsius, n.mhz, n.memory_used as f64]),
+                            Some(n) => values.extend([n.total(), n.busy, n.encode, n.decode, n.watts, n.celsius, n.mhz, n.fan, n.memory_used as f64]),
                             // Asleep: nothing runs on it, and it draws next to nothing.
-                            None => values.extend([0.0, 0.0, 0.0, 0.0, 0.0, f64::NAN, 0.0, 0.0]),
+                            None => values.extend([0.0, 0.0, 0.0, 0.0, 0.0, f64::NAN, 0.0, f64::NAN, 0.0]),
                         },
                     }
                 }

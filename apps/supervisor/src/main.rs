@@ -48,6 +48,9 @@ const COARSE_EVERY: f64 = 60.0;
 /// background work too.
 const BUSY_CPU: f64 = 80.0;
 const BUSY_FOR: f64 = 60.0;
+/// Why such a run was lowered (`Lowered::why`): the lowering that is
+/// taken back from one that turns out to compute on a GPU.
+const BUSY_JOB: &str = "a terminal's job, busy for a minute and more";
 const LOG_KEPT: usize = 50;
 
 const USAGE: &str = "usage: olo-supervisor [--status [--json] | --on | --off]
@@ -405,6 +408,19 @@ impl Supervisor {
                 self.note(format!("Put {} ({}) back: it's the active window's now", l.name, pid));
             }
         }
+        // And what was lowered as a terminal's busy job and computes on
+        // a GPU since (a model's server lowered while it was still
+        // loading, before it opened the card): it isn't background work
+        // someone can wait for, and what it feeds the GPU with is what
+        // the GPU then waits on. By its name it stays lowered: the
+        // person's list says so.
+        let computing: Vec<i32> = self.lowered.iter().filter(|(pid, l)| l.why == BUSY_JOB && olo_system::procs::computes_on_a_gpu(**pid)).map(|(pid, _)| *pid).collect();
+        for pid in computing {
+            priority::restore(pid);
+            if let Some(l) = self.lowered.remove(&pid) {
+                self.note(format!("Put {} ({}) back: it computes on a GPU", l.name, pid));
+            }
+        }
         self.units_put_back(&units_before);
         if settings.priorities {
             let background: HashSet<&str> = settings.background.iter().map(String::as_str).collect();
@@ -419,9 +435,14 @@ impl Supervisor {
                 if !(by_name || busy) || self.olo(p, by_name) {
                     continue;
                 }
+                // (Nor a busy job that computes on a GPU: asked only of
+                // one that would be lowered, as above.)
+                if busy && olo_system::procs::computes_on_a_gpu(p.pid) {
+                    continue;
+                }
                 let nice = settings.background_nice.clamp(1, 19);
                 if let Some(before) = priority::lower(p.pid, nice) {
-                    let why = if by_name { "background work (by its name)".to_owned() } else { "a terminal's job, busy for a minute and more".to_owned() };
+                    let why = if by_name { "background work (by its name)".to_owned() } else { BUSY_JOB.to_owned() };
                     // Its unit too, if it runs in one of the person's own
                     // manager's: there its nice doesn't reach past it.
                     let unit = olo_system::systemd::user_unit_of(p.pid).filter(|u| priority::unit_lowerable(u));
@@ -486,7 +507,12 @@ impl Supervisor {
                 }
                 let mut judged = Vec::new();
                 if !background.contains(p.name.as_str()) {
-                    judged.extend(detect::spin(&f.fine, th));
+                    // (Not one that computes on a GPU: busy, waiting on
+                    // nothing, no I/O and its memory unchanged is how a
+                    // model's server looks while it works, none of what
+                    // it does on the card being among the signals. Asked
+                    // only of one already judged stuck.)
+                    judged.extend(detect::spin(&f.fine, th).filter(|_| !olo_system::procs::computes_on_a_gpu(p.pid)));
                 }
                 judged.extend(detect::leak(&f.coarse, &system, th));
                 let growing = f.coarse.len() >= 3 && f.coarse.back().map(|x| x.1) > f.coarse.get(f.coarse.len() - 3).map(|x| x.1);

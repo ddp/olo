@@ -119,7 +119,8 @@ impl Cats {
                 None => ("All", &snap.total),
             };
             match cell.column {
-                0 => cell.text(g, name.to_owned()),
+                // (By Cat and By Topic begin with a cat's name; By Day with a day.)
+                0 => cell.text(g, if model == 3 || cell.row >= all.len() { name.to_owned() } else { data::proper(name) }),
                 1 => cell.text(g, u.turns.to_string()),
                 2 => cell.text(g, data::hours(u.seconds)),
                 3 => cell.text(g, data::tokens(u.input)),
@@ -188,7 +189,7 @@ impl Cats {
         let list = ColumnListView::new(cx, "cats-gate", &self.lists[4], columns, snap.branches.len(), move |_: &Cats, cell, g| {
             let b = &rows.branches[cell.row];
             match cell.column {
-                0 => cell.text(g, b.cat.clone()),
+                0 => cell.text(g, data::proper(&b.cat)),
                 1 => cell.text(g, b.name.strip_prefix(&format!("cats/{}/", b.cat)).unwrap_or(&b.name).to_owned()),
                 2 => cell.text(
                     g,

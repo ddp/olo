@@ -415,6 +415,13 @@ pub fn git(args: &[&str]) -> String {
     run("git", &all).unwrap_or_default()
 }
 
+/// A cat's name as it is shown: the ledgers and branches spell it lower
+/// case (tava), people and `cats --summary` with its capital (Tava).
+pub fn proper(name: &str) -> String {
+    let mut c = name.chars();
+    c.next().map_or_else(String::new, |first| first.to_uppercase().chain(c).collect())
+}
+
 /// Tokens as a person reads them: 6.97 M, 66.1 k, 812.
 pub fn tokens(n: f64) -> String {
     if n >= 1e9 {
@@ -550,6 +557,7 @@ mod tests {
 
     #[test]
     fn figures_read_as_a_person_reads_them() {
+        assert_eq!((proper("tava").as_str(), proper("Naga").as_str(), proper("").as_str()), ("Tava", "Naga", ""));
         assert_eq!(tokens(6973013.0), "6.97 M");
         assert_eq!(tokens(66124.0), "66.1 k");
         assert_eq!(tokens(812.0), "812");

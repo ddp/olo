@@ -117,7 +117,7 @@ fn turns_table(s: &Snapshot, picked: &[usize], with_cat: bool) -> Table {
             let (input, output) = t.usage.map_or(("—".to_owned(), "—".to_owned()), |u| (data::tokens(u[0]), data::tokens(u[2])));
             let mut row = vec![if t.ended.is_empty() { "undated".to_owned() } else { t.ended.replace('T', " ").trim_end_matches('Z').to_owned() }];
             if with_cat {
-                row.push(t.cat.clone());
+                row.push(data::proper(&t.cat));
             }
             row.extend([t.topic.clone(), t.outcome.clone(), data::hours(t.seconds), input, output, or_dash(&t.host)]);
             row
@@ -130,7 +130,7 @@ fn branches_table(s: &Snapshot, picked: Vec<&Branch>) -> Table {
     Table {
         name: "Branches",
         columns: vec![("Cat", 70.0, false), ("Branch", 330.0, false), ("Review", 110.0, false), ("Tip", 80.0, true)],
-        rows: picked.iter().map(|b| vec![b.cat.clone(), short(b), verdict(b.review.as_deref()), data::age(s.at, b.tip)]).collect(),
+        rows: picked.iter().map(|b| vec![data::proper(&b.cat), short(b), verdict(b.review.as_deref()), data::age(s.at, b.tip)]).collect(),
         opens: picked.iter().map(|b| Target::Branch(b.name.clone())).collect(),
         empty: "No branches on origin.",
     }
@@ -180,7 +180,7 @@ fn grouped(s: &Snapshot, picked: &[usize], name: &'static str, title: &'static s
 
 fn by_topic(s: &Snapshot, picked: &[usize], with_cat: bool) -> Table {
     grouped(s, picked, "Topics", if with_cat { "Cat / Topic" } else { "Topic" }, |t| {
-        (if with_cat { format!("{} / {}", t.cat, t.topic) } else { t.topic.clone() }, Target::Topic(t.cat.clone(), t.topic.clone()))
+        (if with_cat { format!("{} / {}", data::proper(&t.cat), t.topic) } else { t.topic.clone() }, Target::Topic(t.cat.clone(), t.topic.clone()))
     })
 }
 
@@ -195,7 +195,7 @@ fn by_day(s: &Snapshot, picked: &[usize]) -> Table {
 }
 
 fn by_cat(s: &Snapshot, picked: &[usize]) -> Table {
-    grouped(s, picked, "Cats", "Cat", |t| (t.cat.clone(), Target::Cat(t.cat.clone())))
+    grouped(s, picked, "Cats", "Cat", |t| (data::proper(&t.cat), Target::Cat(t.cat.clone())))
 }
 
 /// Whether `branch` (cats/CAT/NAME) is `topic`'s: named for it, or a
@@ -251,7 +251,7 @@ pub fn spec(s: &Snapshot, target: &Target, git: &dyn Fn(&[&str]) -> String) -> S
                 (Some(a), Some(w)) if w > 0 => Some((a as f32 / w as f32, "Awaiting branches approved".to_owned(), format!("{a} of {w}"))),
                 _ => None,
             });
-            let name = line.map_or_else(|| cat.clone(), |c| c.name.clone());
+            let name = line.map_or_else(|| data::proper(cat), |c| c.name.clone());
             let reviews = where_reviews(s, |r| r.branch.starts_with(&format!("cats/{cat}/")));
             Spec {
                 title: name.clone(),
@@ -269,7 +269,7 @@ pub fn spec(s: &Snapshot, target: &Target, git: &dyn Fn(&[&str]) -> String) -> S
             let branches: Vec<&Branch> = s.branches.iter().filter(|b| branch_of_topic(&b.name, cat, topic)).collect();
             let reviews = where_reviews(s, |r| branch_of_topic(&r.branch, cat, topic));
             let days: Vec<&str> = turns.iter().map(|&i| s.turns[i].day.as_str()).filter(|d| *d != "undated").collect();
-            let mut facts = vec![fact("Cat", cat.clone()), fact("Topic", topic.clone())];
+            let mut facts = vec![fact("Cat", data::proper(cat)), fact("Topic", topic.clone())];
             if let (Some(first), Some(last)) = (days.iter().min(), days.iter().max()) {
                 facts.push(fact("Worked", if first == last { (*first).to_owned() } else { format!("{first} to {last}") }));
             }
@@ -277,7 +277,7 @@ pub fn spec(s: &Snapshot, target: &Target, git: &dyn Fn(&[&str]) -> String) -> S
             facts.extend(usage_facts(&u));
             let words = turns.first().map(|&i| s.turns[i].task.clone()).filter(|t| !t.is_empty()).map(|t| ("Its newest turn was asked", t));
             Spec {
-                title: format!("{cat} / {topic}"),
+                title: format!("{} / {topic}", data::proper(cat)),
                 heading: topic.clone(),
                 facts,
                 words,
@@ -310,7 +310,7 @@ pub fn spec(s: &Snapshot, target: &Target, git: &dyn Fn(&[&str]) -> String) -> S
             let u = usage_of(turns.iter().map(|&i| &s.turns[i]));
             let reviews = where_reviews(s, |r| r.branch == *name);
             let listed = branch.map(|b| commits(git, &b.sha)).unwrap_or_default();
-            let mut facts = vec![fact("Cat", cat.clone()), fact("Branch", name.clone())];
+            let mut facts = vec![fact("Cat", data::proper(&cat)), fact("Branch", name.clone())];
             match branch {
                 Some(b) => facts.extend([
                     fact("Tip", b.sha.chars().take(9).collect::<String>()),
@@ -345,7 +345,7 @@ pub fn spec(s: &Snapshot, target: &Target, git: &dyn Fn(&[&str]) -> String) -> S
         Target::Turn(i) => {
             let Some(t) = s.turns.get(*i) else { return gone("Turn") };
             let mut facts = vec![
-                fact("Cat", t.cat.clone()),
+                fact("Cat", data::proper(&t.cat)),
                 fact("Topic", t.topic.clone()),
                 fact("Assignment", or_dash(&t.id)),
                 fact("Host", or_dash(&t.host)),
@@ -373,8 +373,8 @@ pub fn spec(s: &Snapshot, target: &Target, git: &dyn Fn(&[&str]) -> String) -> S
             let mut same_table = turns_table(s, &same, false);
             same_table.name = "Same Topic";
             Spec {
-                title: format!("{} turn, {}", t.cat, if t.ended.is_empty() { "undated" } else { &t.ended }),
-                heading: format!("{} / {}", t.cat, t.topic),
+                title: format!("{} turn, {}", data::proper(&t.cat), if t.ended.is_empty() { "undated" } else { &t.ended }),
+                heading: format!("{} / {}", data::proper(&t.cat), t.topic),
                 facts,
                 words: (!t.task.is_empty()).then(|| ("It was asked", t.task.clone())),
                 bar: cached_bar(&one),
@@ -556,6 +556,11 @@ mod tests {
         let s = snapshot();
         let spec = spec(&s, &Target::Cat("nandi".into()), &none);
         assert_eq!(spec.heading, "Nandi");
+        // A cat is named with its capital wherever it is shown.
+        let all = super::spec(&s, &Target::All, &none);
+        assert!(table(&all, "Cats").rows.iter().all(|r| r[0] == "Nandi" || r[0] == "Tava"));
+        assert!(table(&all, "Topics").rows.iter().all(|r| r[0].starts_with("Nandi / ") || r[0].starts_with("Tava / ")));
+        assert!(table(&all, "Branches").rows.iter().all(|r| r[0] == "Nandi"));
         assert!(spec.facts.contains(&fact("Approved, not landed", "1")) && spec.facts.contains(&fact("Turns", "2 (2 with usage recorded)")));
         assert_eq!(spec.bar.as_ref().map(|b| b.2.as_str()), Some("1 of 3"));
         assert_eq!(table(&spec, "Branches").rows.len(), 3);

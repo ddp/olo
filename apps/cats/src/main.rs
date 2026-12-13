@@ -16,7 +16,7 @@
 //!   ones first, oldest first.
 //!
 //! It only reads (`data` has from where). `olo-cats --dump` prints what
-//! the window would show.
+//! the window would show; `--tab NAME` opens it on a tab.
 
 mod data;
 mod sexp;
@@ -57,8 +57,8 @@ enum Msg {
 }
 
 impl Cats {
-    fn new(cx: &mut Cx<Self>) -> Cats {
-        let mut cats = Cats { tab: 0, snap: None, reading: false, arrived: Arc::default(), lists: std::array::from_fn(|_| ListModel::new(false)), scroll: ScrollHandle::new() };
+    fn new(tab: usize, cx: &mut Cx<Self>) -> Cats {
+        let mut cats = Cats { tab, snap: None, reading: false, arrived: Arc::default(), lists: std::array::from_fn(|_| ListModel::new(false)), scroll: ScrollHandle::new() };
         cats.read(cx);
         cats
     }
@@ -93,14 +93,14 @@ impl Cats {
     fn usage_list(&self, cx: &mut Cx<Self>, id: &'static str, model: usize, first: &'static str, rows: fn(&Snapshot) -> &Vec<(String, Usage)>) -> Element {
         let Some(snap) = self.snap.clone() else { return div().into_element() };
         let columns = vec![
-            Column::new(first, 300.0),
-            Column::new("Turns", 60.0).right(),
-            Column::new("Time", 80.0).right(),
-            Column::new("Input", 84.0).right(),
-            Column::new("Cached", 84.0).right(),
-            Column::new("Output", 76.0).right(),
-            Column::new("Reasoning", 84.0).right(),
-            Column::new("Cost", 84.0).right(),
+            Column::new(first, 260.0).no_sort(),
+            Column::new("Turns", 60.0).no_sort().right(),
+            Column::new("Time", 80.0).no_sort().right(),
+            Column::new("Input", 84.0).no_sort().right(),
+            Column::new("Cached", 84.0).no_sort().right(),
+            Column::new("Output", 76.0).no_sort().right(),
+            Column::new("Reasoning", 84.0).no_sort().right(),
+            Column::new("Cost", 84.0).no_sort().right(),
         ];
         let count = rows(&snap).len() + 1;
         let list = ColumnListView::new(cx, id, &self.lists[model], columns, count, move |_: &Cats, cell, g| {
@@ -131,13 +131,13 @@ impl Cats {
             return note(format!("The cats’ state could not be read: {why}"));
         }
         let columns = vec![
-            Column::new("Cat", 90.0),
-            Column::new("Agent", 80.0),
-            Column::new("State", 90.0),
-            Column::new("Approved, not landed", 150.0).right(),
-            Column::new("Changes asked", 110.0).right(),
-            Column::new("Unreviewed", 90.0).right(),
-            Column::new("Awaiting the gate", 130.0).right(),
+            Column::new("Cat", 90.0).no_sort(),
+            Column::new("Agent", 80.0).no_sort(),
+            Column::new("State", 90.0).no_sort(),
+            Column::new("Approved, not landed", 150.0).no_sort().right(),
+            Column::new("Changes asked", 110.0).no_sort().right(),
+            Column::new("Unreviewed", 90.0).no_sort().right(),
+            Column::new("Awaiting the gate", 130.0).no_sort().right(),
         ];
         let rows = snap.clone();
         let figure = |n: Option<u64>| n.map_or_else(|| "?".to_owned(), |n| n.to_string());
@@ -171,7 +171,7 @@ impl Cats {
 
     fn gate(&self, cx: &mut Cx<Self>) -> Element {
         let Some(snap) = self.snap.clone() else { return div().into_element() };
-        let columns = vec![Column::new("Cat", 80.0), Column::new("Branch", 420.0), Column::new("Review", 130.0), Column::new("Tip", 90.0).right()];
+        let columns = vec![Column::new("Cat", 80.0).no_sort(), Column::new("Branch", 420.0).no_sort(), Column::new("Review", 130.0).no_sort(), Column::new("Tip", 90.0).no_sort().right()];
         let rows = snap.clone();
         let now = snap.at;
         let list = ColumnListView::new(cx, "cats-gate", &self.lists[4], columns, snap.branches.len(), move |_: &Cats, cell, g| {
@@ -192,12 +192,9 @@ impl Cats {
                 _ => {}
             }
         })
-        .empty_text("No cats branches on origin, as this computer last fetched it.");
+        .empty_text("No cats branches on origin.");
         let approved = snap.branches.iter().filter(|b| b.review.as_deref() == Some("approve")).count();
-        let words = format!(
-            "{} branches on origin as this computer last fetched it; the newest review of {approved} approved. Approved first, oldest first. The Board’s counts are cats’ own and leave out what main already has.",
-            snap.branches.len()
-        );
+        let words = format!("{} branches on origin now; the newest review of {approved} approved. Approved first, oldest first.", snap.branches.len());
         div().flex_1().flex().flex_col().gap(px(m::SPACING)).child(StringView::new(words).wrap(true)).child(div().flex_1().child(list)).into_element()
     }
 
@@ -277,11 +274,13 @@ fn main() {
         print!("{}", data::dump(&data::fetch()));
         return;
     }
+    // `--tab NAME` opens on that tab (board, cat, topic, day, gate, summary).
+    let tab = args.iter().position(|a| a == "--tab").and_then(|i| args.get(i + 1)).and_then(|name| TABS.iter().position(|t| t.to_lowercase().ends_with(&name.to_lowercase()))).unwrap_or(0);
     if instance::forward(APP_ID, &args) {
         return;
     }
     olo_kit::run(APP_ID, |app| {
-        let window = olo_kit::open_window(WindowOptions::new("Cats", 940.0, 560.0).min_size(640.0, 360.0), Cats::new);
+        let window = olo_kit::open_window(WindowOptions::new("Cats", 940.0, 560.0).min_size(640.0, 360.0), move |cx| Cats::new(tab, cx));
         instance::listen(APP_ID, olo_kit::proxy());
         olo_kit::message_handler(app, move |message, _| {
             if message.is::<Launch>() {

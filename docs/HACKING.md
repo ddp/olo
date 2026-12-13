@@ -49886,3 +49886,34 @@ The macOS client (`.github/workflows/agent-armada-release.yml`) has not
 been built since the app took on the shared screen pane, which is
 Linux's own (`pidfd`, `/proc`): it is to be gated there before a release
 says it has one (TODO, AF-REAL).
+
+## Cats (apps/cats)
+
+`olo-cats`, in ddp's port only: Cyberspace's cats on the desktop, where
+`cats` showed them in a terminal. It only reads; it dispatches, records,
+gates and lands nothing.
+
+- **Board**: who herds, each cat's state, and the approved branches no
+  gate has landed. These are `cats --summary`'s own figures, read from
+  its sentences (`data::read_summary`), so the window cannot disagree
+  with the program that derives them; the Summary tab shows the text
+  whole, and is what to read if a sentence changes and a figure shows
+  `?`.
+- **By Cat, By Topic, By Day**: turns, time, tokens and cost, summed
+  from each cat host's `~/.claude/skills/cats/turns.sexp`, fetched over
+  ssh off the window's thread. A host's ledger holds the turns that host
+  recorded, so the hosts' records are added, as `cats efficiency` adds
+  them. Cost is recorded only by the agents that report it (Hermes).
+- **Gate**: origin's `cats/*` branches, asked of origin now (`git
+  ls-remote`: a checkout's `refs/remotes` keep branches the gate landed
+  and deleted), each with its newest review from the hosts'
+  `assignments.sexp`; approved first, oldest first.
+
+`olo-cats --dump` prints what the window would show. Checked on
+2026-12-13 against `cats`: turns and measured turns per cat equal `cats
+efficiency`'s, and the Gate's per-cat counts (approved, changes asked,
+unreviewed) equal the summary's. `--tab NAME` opens on a tab.
+`OLO_CATS_HOSTS` (default `fluffy om`) and `OLO_CATS_REPO` (default
+`~/cyberspace`) name other hosts and another checkout. It is installed
+by hand: the stripped binary to `~/.local/bin`, `apps/cats/olo-cats.desktop`
+to `~/.local/share/applications`.

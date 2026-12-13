@@ -7,8 +7,10 @@
 //! topic and day) are added here from the turn records themselves, each
 //! cat host's `turns.sexp`: a host's ledger holds the turns that host
 //! recorded, so the hosts' records are added, as `cats` adds them. The
-//! branch list is this computer's own view of origin (`refs/remotes`),
-//! with each branch's newest review from the hosts' `assignments.sexp`.
+//! branch list is origin's own, asked now (`git ls-remote`: this
+//! computer's `refs/remotes` keep branches the gate landed and deleted,
+//! 523 against origin's 418 on 2026-12-13), with each branch's newest
+//! review from the hosts' `assignments.sexp`.
 //!
 //! Everything here reads. Nothing is dispatched, recorded, gated or
 //! landed from this program.
@@ -135,6 +137,18 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// `run`, with `input` given to the program.
+fn run_with(program: &str, args: &[&str], input: &str) -> Result<String, String> {
+    use std::{io::Write as _, process::Stdio};
+    let mut child = Command::new(program).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("{program}: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("no input")?;
+    let input = input.to_owned();
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let out = child.wait_with_output().map_err(|e| format!("{program}: {e}"))?;
+    let _ = writer.join();
+    if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).into_owned()) } else { Err("it failed".into()) }
+}
+
 /// The topic an assignment ID names: what follows STAMP-CAT-ACT-.
 pub fn topic_of(id: &str, cat: &str) -> String {
     let mark = format!("-{cat}-");
@@ -240,21 +254,22 @@ pub fn read_host(text: &str) -> (Vec<Turn>, Vec<(String, String, String)>) {
     (turns.lines().filter_map(sexp::parse).filter_map(|v| turn_of(&v)).collect(), reviews.lines().filter_map(sexp::parse).filter_map(|v| review_of(&v)).collect())
 }
 
-/// origin's cats branches as this computer last fetched them:
-/// `cats/CAT/NAME`, each with its tip's time.
-pub fn read_branches(refs: &str) -> Vec<Branch> {
+/// origin's cats branches (`git ls-remote`'s lines, "SHA<tab>refs/heads/
+/// cats/CAT/NAME"), each with its tip's time where `times` ("SHA|seconds"
+/// a line, of the commits this computer has) knows it.
+pub fn read_branches(refs: &str, times: &str) -> Vec<Branch> {
+    let when: BTreeMap<&str, u64> = times.lines().filter_map(|l| l.split_once('|')).filter_map(|(sha, t)| Some((sha, t.trim().parse().ok()?))).collect();
     refs.lines()
         .filter_map(|line| {
-            let (name, tip) = line.split_once('|')?;
-            let short = name.strip_prefix("origin/")?;
-            let rest = short.strip_prefix("cats/")?;
-            let (cat, _) = rest.split_once('/')?;
-            Some(Branch { cat: cat.to_owned(), name: short.to_owned(), tip: tip.trim().parse().unwrap_or(0), review: None })
+            let (sha, name) = line.split_once('\t')?;
+            let short = name.trim().strip_prefix("refs/heads/")?;
+            let (cat, _) = short.strip_prefix("cats/")?.split_once('/')?;
+            Some(Branch { cat: cat.to_owned(), name: short.to_owned(), tip: when.get(sha).copied().unwrap_or(0), review: None })
         })
         .collect()
 }
 
-pub fn assemble(summary: Result<String, String>, host_texts: Vec<(String, Result<String, String>)>, refs: Result<String, String>, at: u64) -> Snapshot {
+pub fn assemble(summary: Result<String, String>, host_texts: Vec<(String, Result<String, String>)>, refs: Result<(String, String), String>, at: u64) -> Snapshot {
     let (overview, cats, closing) = summary.as_deref().map(read_summary).unwrap_or_default();
     let mut snap = Snapshot {
         at,
@@ -294,8 +309,8 @@ pub fn assemble(summary: Result<String, String>, host_texts: Vec<(String, Result
     }
     (snap.by_cat, snap.by_topic, snap.by_day) = (sorted(cat, false), sorted(topic, false), sorted(day, true));
     match refs {
-        Ok(refs) => {
-            snap.branches = read_branches(&refs);
+        Ok((refs, times)) => {
+            snap.branches = read_branches(&refs, &times);
             for b in &mut snap.branches {
                 b.review = newest.get(&b.name).map(|(_, verdict)| verdict.clone());
             }
@@ -326,7 +341,12 @@ pub fn fetch() -> Snapshot {
             (host, text)
         })
         .collect();
-    let refs = run("git", &["-C", &repo, "for-each-ref", "--format=%(refname:short)|%(committerdate:unix)", "refs/remotes/origin/cats"]);
+    let refs = run("git", &["-C", &repo, "ls-remote", "origin", "refs/heads/cats/*"]).map(|refs| {
+        // The tips' times, of the commits this computer has fetched.
+        let shas: String = refs.lines().filter_map(|l| l.split_once('\t')).map(|(sha, _)| format!("{sha}\n")).collect();
+        let times = run_with("git", &["-C", &repo, "log", "--no-walk=unsorted", "--ignore-missing", "--format=%H|%ct", "--stdin"], &shas).unwrap_or_default();
+        (refs, times)
+    });
     assemble(summary, texts, refs, now())
 }
 
@@ -421,8 +441,8 @@ mod tests {
 
     #[test]
     fn turns_add_up_by_cat_topic_and_day() {
-        let refs = "origin/cats/naga/defects1|100\norigin/cats/tava/new|50\norigin/main|1\n";
-        let s = assemble(Err("no cats here".into()), vec![("fluffy".into(), Ok(TURNS.into())), ("om".into(), Err("unreachable".into()))], Ok(refs.into()), 1000);
+        let refs = ("aa\trefs/heads/cats/naga/defects1\nbb\trefs/heads/cats/tava/new\ncc\trefs/heads/main\n".to_owned(), "aa|100\nbb|50\n".to_owned());
+        let s = assemble(Err("no cats here".into()), vec![("fluffy".into(), Ok(TURNS.into())), ("om".into(), Err("unreachable".into()))], Ok(refs), 1000);
         // The torn last turn is skipped, as the ledger's own reader skips it.
         assert_eq!(s.total.turns, 3);
         assert_eq!(s.total.measured, 2);
@@ -438,6 +458,7 @@ mod tests {
         assert_eq!(s.unread, vec![("om".to_owned(), "unreachable".to_owned())]);
         // The newest review of a branch is its review; approved ones lead.
         assert_eq!(s.branches.len(), 2);
+        assert_eq!(s.branches[0].tip, 100);
         assert_eq!((s.branches[0].name.as_str(), s.branches[0].review.as_deref()), ("cats/naga/defects1", Some("approve")));
         assert_eq!((s.branches[1].cat.as_str(), s.branches[1].review.as_deref()), ("tava", None));
     }

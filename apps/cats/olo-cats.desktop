@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Cats
+Comment=Cyberspace's cats: what waits on you, what the turns cost, and the gate's backlog
+Exec=olo-cats
+Icon=utilities-system-monitor
+Categories=Development;
+Terminal=false

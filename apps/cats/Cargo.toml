@@ -1,0 +1,15 @@
+[package]
+name = "olo-cats"
+description = "The cats at a glance: what waits on you, what the turns cost, and what the gate has not reached"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "olo-cats"
+path = "src/main.rs"
+
+[dependencies]
+olo-crash.workspace = true
+olo-kit.workspace = true
+olo-xdg.workspace = true

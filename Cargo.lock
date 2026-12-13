@@ -7653,6 +7653,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "olo-cats"
+version = "0.1.0"
+dependencies = [
+ "olo-crash",
+ "olo-kit",
+ "olo-xdg",
+]
+
+[[package]]
 name = "olo-chime"
 version = "0.1.0"
 dependencies = [

@@ -15,10 +15,15 @@
 //! - Gate: every branch on origin the gate has not reached, approved
 //!   ones first, oldest first.
 //!
+//! A double-click on any row of the lists opens that entry's details in
+//! a window of its own (`detail` has what each shows), and the rows of
+//! those windows open theirs in turn.
+//!
 //! It only reads (`data` has from where). `olo-cats --dump` prints what
 //! the window would show; `--tab NAME` opens it on a tab.
 
 mod data;
+mod detail;
 mod sexp;
 
 use std::{
@@ -27,11 +32,12 @@ use std::{
 };
 
 use data::{Snapshot, Usage};
+use detail::{Spec, Target};
 use olo_kit::{
     Cx, Element, IntoElement, ParentElement as _, ScrollHandle, SharedString, Styled as _, View, WindowOptions, div,
     instance::{self, Launch},
     metrics as m, px,
-    widgets::{Button, Column, ColumnListView, ListModel, ScrollView, StringView, TabView},
+    widgets::{BBox, Button, Column, ColumnListView, ListModel, ScrollView, StatusBar, StringView, TabView, dashboard},
 };
 
 const APP_ID: &str = "olo-cats";
@@ -53,6 +59,9 @@ struct Cats {
 enum Msg {
     Tab(usize),
     Refresh,
+    /// A row opened (double-clicked, or Return on it): the tab's list
+    /// it is in, and which row.
+    Open(usize, usize),
     Look,
 }
 
@@ -121,7 +130,8 @@ impl Cats {
                 7 => cell.text(g, if u.cost == 0.0 { "not recorded".to_owned() } else { data::dollars(u.cost) }),
                 _ => {}
             }
-        });
+        })
+        .on_open(cx.msg_with(move |row: &usize| Msg::Open(model, *row)));
         div().flex_1().flex().flex_col().child(list).into_element()
     }
 
@@ -154,6 +164,7 @@ impl Cats {
                 _ => {}
             }
         })
+        .on_open(cx.msg_with(|row: &usize| Msg::Open(0, *row)))
         .empty_text("cats --summary named no cats.");
         let approved: u64 = snap.cats.iter().filter_map(|c| c.approved).sum();
         let waits = if approved == 0 { "Nothing approved is waiting to be landed.".to_owned() } else { format!("{approved} approved branches wait for a gate run and your word to land.") };
@@ -192,6 +203,7 @@ impl Cats {
                 _ => {}
             }
         })
+        .on_open(cx.msg_with(|row: &usize| Msg::Open(4, *row)))
         .empty_text("No cats branches on origin.");
         let approved = snap.branches.iter().filter(|b| b.review.as_deref() == Some("approve")).count();
         let words = format!("{} branches on origin now; the newest review of {approved} approved. Approved first, oldest first.", snap.branches.len());
@@ -224,6 +236,22 @@ impl View for Cats {
         match message {
             Msg::Tab(i) => self.tab = i.min(TABS.len() - 1),
             Msg::Refresh => self.read(cx),
+            Msg::Open(list, row) => {
+                if let Some(snap) = &self.snap {
+                    let usage = |rows: &Vec<(String, Usage)>| rows.get(row).map(|(name, _)| name.clone());
+                    let target = match list {
+                        0 => snap.cats.get(row).map(|c| Target::Cat(c.name.to_lowercase())),
+                        // (The last row of a usage list is all of them.)
+                        1 => Some(usage(&snap.by_cat).map_or(Target::All, Target::Cat)),
+                        2 => Some(usage(&snap.by_topic).and_then(|n| n.split_once(" / ").map(|(c, t)| Target::Topic(c.to_owned(), t.to_owned()))).unwrap_or(Target::All)),
+                        3 => Some(usage(&snap.by_day).map_or(Target::All, Target::Day)),
+                        _ => snap.branches.get(row).map(|b| Target::Branch(b.name.clone())),
+                    };
+                    if let Some(target) = target {
+                        open_detail(snap.clone(), &target);
+                    }
+                }
+            }
             Msg::Look => {
                 let got = self.arrived.lock().unwrap_or_else(|e| e.into_inner()).take();
                 match got {
@@ -267,11 +295,110 @@ impl View for Cats {
     }
 }
 
+/// An entry's details in a window of its own: its facts in a box, its
+/// own words in another, a bar where a part of a whole says something,
+/// and its lists under tabs. A row of those opens its entry in turn.
+struct Detail {
+    snap: Arc<Snapshot>,
+    spec: Spec,
+    tab: usize,
+    lists: Vec<ListModel>,
+    scroll: ScrollHandle,
+}
+
+#[derive(Clone)]
+enum DetailMsg {
+    Tab(usize),
+    Open(usize),
+}
+
+fn open_detail(snap: Arc<Snapshot>, target: &Target) {
+    let spec = detail::spec(&snap, target, &data::git);
+    let options = WindowOptions::new(spec.title.clone(), 820.0, 660.0).min_size(560.0, 420.0);
+    olo_kit::open_window(options, move |_| Detail { lists: spec.tables.iter().map(|_| ListModel::new(false)).collect(), snap, spec, tab: 0, scroll: ScrollHandle::new() });
+}
+
+impl View for Detail {
+    type Message = DetailMsg;
+
+    fn message(&mut self, message: DetailMsg, cx: &mut Cx<Self>) {
+        match message {
+            DetailMsg::Tab(i) => self.tab = i.min(self.spec.tables.len().saturating_sub(1)),
+            DetailMsg::Open(row) => {
+                if let Some(target) = self.spec.tables.get(self.tab).and_then(|t| t.opens.get(row)) {
+                    open_detail(self.snap.clone(), target);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn body(&mut self, cx: &mut Cx<Self>) -> Element {
+        let spec = &self.spec;
+        // The facts in two columns, the first the longer.
+        let half = spec.facts.len().div_ceil(2);
+        let column = |rows: &[(String, String)]| {
+            let rows: Vec<(SharedString, SharedString)> = rows.iter().map(|(l, v)| (SharedString::from(l.clone()), SharedString::from(v.clone()))).collect();
+            div().flex_1().h(px(dashboard::facts_height(half))).child(dashboard::Facts::new(rows))
+        };
+        let (left, right) = spec.facts.split_at(half);
+        let mut page = div().size_full().flex().flex_col().gap(px(m::SPACING)).p(px(m::SPACING)).child(StringView::new(spec.heading.clone()).bold(true).size(16.0).cut(true));
+        if !spec.facts.is_empty() {
+            page = page.child(BBox::new("Details").child(div().w_full().flex().flex_row().gap(px(m::SPACING * 2.0)).child(column(left)).child(column(right))));
+        }
+        if let Some((label, words)) = &spec.words {
+            page = page.child(BBox::new(*label).child(StringView::new(words.clone()).wrap(true).lines(4)));
+        }
+        if let Some((fraction, label, figure)) = &spec.bar {
+            page = page.child(StatusBar::new(*fraction).label(label.clone()).trailing(figure.clone()));
+        }
+        if let Some(table) = spec.tables.get(self.tab) {
+            let names: Vec<SharedString> = spec.tables.iter().map(|t| SharedString::from(format!("{} ({})", t.name, t.rows.len()))).collect();
+            let columns: Vec<Column> =
+                table.columns.iter().map(|(title, width, figures)| if *figures { Column::new(*title, *width).no_sort().right() } else { Column::new(*title, *width).no_sort() }).collect();
+            let tab = self.tab;
+            let list = ColumnListView::new(cx, format!("cats-detail-{tab}"), &self.lists[tab], columns, table.rows.len(), move |d: &Detail, cell, g| {
+                if let Some(text) = d.spec.tables.get(tab).and_then(|t| t.rows.get(cell.row)).and_then(|r| r.get(cell.column)) {
+                    cell.text(g, text.clone());
+                }
+            })
+            .empty_text(table.empty)
+            .on_open(cx.msg_with(|row: &usize| DetailMsg::Open(*row)));
+            page = page.child(
+                TabView::new("cats-detail-tabs", names, self.tab).grows().on_select(cx.msg_with(|i: &usize| DetailMsg::Tab(*i))).child(div().flex_1().flex().flex_col().p(px(m::SPACING)).child(list)),
+            );
+        }
+        if let Some(text) = &spec.text {
+            // A file's changes, a line a line, in the fixed-width face.
+            let lines = text.lines().map(|l| StringView::new(if l.is_empty() { " ".to_owned() } else { l.replace('\t', "    ") }).mono(true).into_element());
+            page = page.child(div().flex_1().min_h_0().flex().flex_col().child(ScrollView::new(&self.scroll).child(div().w_full().flex().flex_col().p(px(m::SPACING)).children(lines))));
+        }
+        page.into_element()
+    }
+}
+
 fn main() {
     olo_crash::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--dump") {
         print!("{}", data::dump(&data::fetch()));
+        return;
+    }
+    // `--open cat NAME | topic CAT TOPIC | day DAY | branch NAME | all`:
+    // that entry's details, as a double-click on its row opens them.
+    if let Some(i) = args.iter().position(|a| a == "--open") {
+        let word = |n: usize| args.get(i + n).cloned().unwrap_or_default();
+        let target = match word(1).as_str() {
+            "cat" => Target::Cat(word(2)),
+            "topic" => Target::Topic(word(2), word(3)),
+            "day" => Target::Day(word(2)),
+            "branch" => Target::Branch(word(2)),
+            "commit" => Target::Commit(word(2), word(3)),
+            "patch" => Target::Patch(word(2), word(3), word(4)),
+            _ => Target::All,
+        };
+        let snap = Arc::new(data::fetch());
+        olo_kit::run(APP_ID, move |_| open_detail(snap, &target));
         return;
     }
     // `--tab NAME` opens on that tab (board, cat, topic, day, gate, summary).

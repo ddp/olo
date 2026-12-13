@@ -49918,6 +49918,24 @@ gates and lands nothing.
   and deleted), each with its newest review from the hosts'
   `assignments.sexp`; approved first, oldest first.
 
+A double-click on any row of those lists (or Return on it: the kit's
+`ColumnListView::on_open`) opens that entry's details in a window of its
+own, and so does any row of a details window: a cat, a topic, a day, a
+branch, a turn, a review, a commit, and what a commit changed in one
+file. `detail::spec` makes what each shows from the reading, apart from
+the window (its test follows every row of every list to the end and
+finds none that leads nowhere): facts in a `BBox` (`dashboard::Facts`,
+two columns), the entry's own words in another (a turn's task, a
+commit's message, cats' sentence about a cat), a `StatusBar` where a
+part of a whole says something (branches approved, input read from
+cache), and its lists under a `TabView`, each tab with its count; a
+file's changes are read whole in a `ScrollView`. Commits and changes
+are asked of this computer's checkout (`data::git`), so a tip not
+fetched here lists none. `olo-cats --open cat NAME | topic CAT TOPIC |
+day DAY | branch NAME | commit SHA BRANCH | patch SHA BRANCH FILE | all`
+opens one directly. The Summary tab is text, not rows, and opens
+nothing.
+
 `olo-cats --dump` prints what the window would show. Checked on
 2026-12-13 against `cats`: turns and measured turns per cat equal `cats
 efficiency`'s, and the Gate's per-cat counts (approved, changes asked,

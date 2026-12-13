@@ -43,7 +43,7 @@ pub struct Usage {
 }
 
 impl Usage {
-    fn add(&mut self, t: &Turn) {
+    pub fn add(&mut self, t: &Turn) {
         self.turns += 1;
         self.seconds += t.seconds;
         if let Some(u) = &t.usage {
@@ -67,6 +67,32 @@ pub struct Turn {
     pub day: String,
     /// Input, cached, output, reasoning tokens and dollars.
     pub usage: Option<[f64; 5]>,
+    /// How it ended: end_turn, timeout, cancelled, error.
+    pub outcome: String,
+    pub slices: f64,
+    /// What it was asked, in the herder's line.
+    pub task: String,
+    /// Its assignment's ID, the host it ran on, the branch that
+    /// published its commits and when it ended (UTC); "" where its record
+    /// has none.
+    pub id: String,
+    pub host: String,
+    pub branch: String,
+    pub ended: String,
+    /// The model calls it made, where its usage says.
+    pub calls: f64,
+}
+
+/// A review record: `(reviewed ID REVIEWER VERDICT UTC (branch B)
+/// (findings N))`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Review {
+    pub id: String,
+    pub reviewer: String,
+    pub verdict: String,
+    pub when: String,
+    pub branch: String,
+    pub findings: String,
 }
 
 /// One cat's paragraph of the summary, with what could be read of it.
@@ -86,6 +112,8 @@ pub struct CatLine {
 pub struct Branch {
     pub cat: String,
     pub name: String,
+    /// Its tip's commit.
+    pub sha: String,
     /// Its tip's commit time, seconds since 1970.
     pub tip: u64,
     /// Its newest review's verdict, if any host recorded one.
@@ -109,6 +137,10 @@ pub struct Snapshot {
     /// Hosts whose ledgers could not be read, each with why.
     pub unread: Vec<(String, String)>,
     pub hosts: Vec<String>,
+    /// Every turn and review read, for the detail windows: turns by when
+    /// they ended, reviews by when they were made, newest first.
+    pub turns: Vec<Turn>,
+    pub reviews: Vec<Review>,
 }
 
 fn now() -> u64 {
@@ -173,21 +205,39 @@ pub fn turn_of(v: &Value) -> Option<Turn> {
         let n = |name: &str| Value::field(t, name).and_then(|f| f.get(1)).and_then(Value::number).unwrap_or(0.0);
         [n("input"), n("cached"), n("output"), n("reasoning"), n("cost-usd")]
     });
-    let id = Value::field(fields, "assignment").and_then(|f| f.get(1)).and_then(Value::text);
+    let said = |name: &str| Value::field(fields, name).and_then(|f| f.get(1)).and_then(Value::text);
+    let id = said("assignment");
     let topic = id.map_or_else(|| "(no assignment)".to_owned(), |id| topic_of(id, &cat));
-    let day = Value::field(fields, "ended").and_then(|f| f.get(1)).and_then(Value::text).and_then(|t| t.get(..10)).unwrap_or("undated").to_owned();
-    Some(Turn { cat, seconds, topic, day, usage })
+    let ended = said("ended").unwrap_or("");
+    let day = ended.get(..10).unwrap_or("undated").to_owned();
+    let calls = Value::field(l, "usage").and_then(|u| Value::field(u, "turn")).and_then(|t| Value::field(t, "calls")).and_then(|f| f.get(1)).and_then(Value::number).unwrap_or(0.0);
+    Some(Turn {
+        seconds,
+        topic,
+        day,
+        usage,
+        outcome: l[3].text().unwrap_or("").to_owned(),
+        slices: l[4].number().unwrap_or(0.0),
+        task: l[5].text().unwrap_or("").to_owned(),
+        id: id.unwrap_or("").to_owned(),
+        host: said("host").unwrap_or("").to_owned(),
+        branch: said("branch").unwrap_or("").to_owned(),
+        ended: ended.to_owned(),
+        calls,
+        cat,
+    })
 }
 
 /// A review record's branch, time and verdict:
 /// `(reviewed ID REVIEWER VERDICT UTC (branch B) ...)`.
-fn review_of(v: &Value) -> Option<(String, String, String)> {
+fn review_of(v: &Value) -> Option<Review> {
     let l = v.list()?;
     if v.head() != Some("reviewed") || l.len() < 5 {
         return None;
     }
     let branch = Value::field(l, "branch")?.get(1)?.text()?.to_owned();
-    Some((branch, l[4].text()?.to_owned(), l[3].text()?.to_owned()))
+    let findings = Value::field(l, "findings").and_then(|f| f.get(1)).and_then(Value::text).unwrap_or("").to_owned();
+    Some(Review { id: l[1].text().unwrap_or("").to_owned(), reviewer: l[2].text().unwrap_or("").to_owned(), verdict: l[3].text()?.to_owned(), when: l[4].text()?.to_owned(), branch, findings })
 }
 
 fn sorted(map: BTreeMap<String, Usage>, by_name_down: bool) -> Vec<(String, Usage)> {
@@ -249,7 +299,7 @@ pub fn read_summary(text: &str) -> (String, Vec<CatLine>, String) {
 
 /// The turns and reviews in what a host sent: its `turns.sexp`, a mark,
 /// and the review lines of its `assignments.sexp`.
-pub fn read_host(text: &str) -> (Vec<Turn>, Vec<(String, String, String)>) {
+pub fn read_host(text: &str) -> (Vec<Turn>, Vec<Review>) {
     let (turns, reviews) = text.split_once(REVIEWS_MARK).unwrap_or((text, ""));
     (turns.lines().filter_map(sexp::parse).filter_map(|v| turn_of(&v)).collect(), reviews.lines().filter_map(sexp::parse).filter_map(|v| review_of(&v)).collect())
 }
@@ -264,7 +314,7 @@ pub fn read_branches(refs: &str, times: &str) -> Vec<Branch> {
             let (sha, name) = line.split_once('\t')?;
             let short = name.trim().strip_prefix("refs/heads/")?;
             let (cat, _) = short.strip_prefix("cats/")?.split_once('/')?;
-            Some(Branch { cat: cat.to_owned(), name: short.to_owned(), tip: when.get(sha).copied().unwrap_or(0), review: None })
+            Some(Branch { cat: cat.to_owned(), name: short.to_owned(), sha: sha.to_owned(), tip: when.get(sha).copied().unwrap_or(0), review: None })
         })
         .collect()
 }
@@ -284,6 +334,8 @@ pub fn assemble(summary: Result<String, String>, host_texts: Vec<(String, Result
         branches: Vec::new(),
         unread: Vec::new(),
         hosts: Vec::new(),
+        turns: Vec::new(),
+        reviews: Vec::new(),
     };
     let (mut cat, mut topic, mut day) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     let mut newest: BTreeMap<String, (String, String)> = BTreeMap::new();
@@ -299,14 +351,18 @@ pub fn assemble(summary: Result<String, String>, host_texts: Vec<(String, Result
                     topic.entry(format!("{} / {}", t.cat, t.topic)).or_insert_with(Usage::default).add(t);
                     day.entry(t.day.clone()).or_insert_with(Usage::default).add(t);
                 }
-                for (branch, when, verdict) in reviews {
-                    if newest.get(&branch).is_none_or(|(w, _)| *w <= when) {
-                        newest.insert(branch, (when, verdict));
+                for r in &reviews {
+                    if newest.get(&r.branch).is_none_or(|(w, _)| *w <= r.when) {
+                        newest.insert(r.branch.clone(), (r.when.clone(), r.verdict.clone()));
                     }
                 }
+                snap.turns.extend(turns);
+                snap.reviews.extend(reviews);
             }
         }
     }
+    snap.turns.sort_by(|a, b| b.ended.cmp(&a.ended));
+    snap.reviews.sort_by(|a, b| b.when.cmp(&a.when));
     (snap.by_cat, snap.by_topic, snap.by_day) = (sorted(cat, false), sorted(topic, false), sorted(day, true));
     match refs {
         Ok((refs, times)) => {
@@ -348,6 +404,15 @@ pub fn fetch() -> Snapshot {
         (refs, times)
     });
     assemble(summary, texts, refs, now())
+}
+
+/// What git says of this computer's checkout of Cyberspace, asked with
+/// `args`; nothing where it fails (a commit not fetched here yet).
+pub fn git(args: &[&str]) -> String {
+    let repo = repo();
+    let mut all = vec!["-C", repo.as_str()];
+    all.extend_from_slice(args);
+    run("git", &all).unwrap_or_default()
 }
 
 /// Tokens as a person reads them: 6.97 M, 66.1 k, 812.

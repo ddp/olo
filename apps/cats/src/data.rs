@@ -28,6 +28,7 @@ const HOSTS: &str = "fluffy om";
 /// Each host's ledgers, under its home.
 const LEDGERS: &str = ".claude/skills/cats";
 const REVIEWS_MARK: &str = "@@olo-cats-reviews";
+const GATE_MARK: &str = "@@olo-cats-gate-runs";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Usage {
@@ -141,6 +142,113 @@ pub struct Snapshot {
     /// they ended, reviews by when they were made, newest first.
     pub turns: Vec<Turn>,
     pub reviews: Vec<Review>,
+    /// The gate's runs, newest first, and each cat's model on each host.
+    pub gate_runs: Vec<GateRun>,
+    pub models: Vec<Model>,
+}
+
+/// One run of the gate: `(gate-run UTC VERDICT (branches B...) (suites
+/// PASSED SELECTED) (parity ...) (inventory PASSED FAILED) (scrutiny ...)
+/// (suite-times (PATH SECONDS)...))`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GateRun {
+    pub when: String,
+    /// green or red.
+    pub verdict: String,
+    /// The cats branches it gated; none for a run of main alone.
+    pub branches: Vec<String>,
+    /// The suites that passed, of those it selected to run.
+    pub passed: u64,
+    pub selected: u64,
+    /// Its other checks, as recorded ("7 0": passed and failed).
+    pub parity: String,
+    pub inventory: String,
+    pub scrutiny: String,
+    /// Each suite it timed, with its seconds.
+    pub suites: Vec<(String, f64)>,
+    /// The host whose ledger has it.
+    pub host: String,
+    /// Its place among all the gate runs as the ledgers were read, host
+    /// after host: cats takes the last of them as a branch's latest.
+    pub read: usize,
+}
+
+/// The agent's model a cat is set to use on a host, as `cats --models`
+/// lists it: the configured default, which the ledgers do not record per
+/// turn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Model {
+    pub host: String,
+    pub cat: String,
+    pub product: String,
+    pub model: String,
+    pub effort: String,
+    pub source: String,
+}
+
+/// What kind of suite a path names, by how it is run.
+pub fn suite_kind(path: &str) -> &'static str {
+    match path.rsplit('.').next() {
+        Some("ss" | "sps" | "sls" | "scm") => "Scheme",
+        Some("sh") => "shell",
+        Some("tla" | "cfg") => "TLA+",
+        Some("swift") => "Swift",
+        _ => "other",
+    }
+}
+
+impl GateRun {
+    /// Its timed suites by kind, most first: "121 Scheme, 6 shell".
+    pub fn kinds(&self) -> String {
+        let mut counts: Vec<(&str, usize)> = Vec::new();
+        for (path, _) in &self.suites {
+            let kind = suite_kind(path);
+            match counts.iter_mut().find(|c| c.0 == kind) {
+                Some(c) => c.1 += 1,
+                None => counts.push((kind, 1)),
+            }
+        }
+        counts.sort_by(|a, b| b.1.cmp(&a.1));
+        if counts.is_empty() { "none timed".to_owned() } else { counts.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", ") }
+    }
+
+    pub fn seconds(&self) -> f64 {
+        self.suites.iter().map(|s| s.1).sum()
+    }
+
+    /// "38 of 39 passed, green".
+    pub fn result(&self) -> String {
+        format!("{} of {} passed, {}", self.passed, self.selected, self.verdict)
+    }
+}
+
+impl Snapshot {
+    /// The model `cat` is set to use: on `host` where that is known, else
+    /// on every host (one name where they agree).
+    pub fn model_of(&self, cat: &str, host: &str) -> String {
+        let mut names: Vec<String> = Vec::new();
+        for m in self.models.iter().filter(|m| m.cat == cat && (host.is_empty() || m.host == host)) {
+            let name = if m.effort == "unknown" || m.effort.is_empty() { m.model.clone() } else { format!("{} ({})", m.model, m.effort) };
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        if names.is_empty() { "unknown".to_owned() } else { names.join(", ") }
+    }
+
+    /// The gate run cats goes by for `branch` when it says a branch has
+    /// passed one: the last that named it as the ledgers are read, host
+    /// after host (`latest-gate`), which is the newest except where the
+    /// hosts' ledgers interleave.
+    pub fn gate_of(&self, branch: &str) -> Option<&GateRun> {
+        self.gate_runs.iter().filter(|g| g.branches.iter().any(|b| b == branch)).max_by_key(|g| g.read)
+    }
+
+    /// The gate's runs that named `branch`, newest first, by their place
+    /// in `gate_runs`.
+    pub fn gate_runs_of(&self, branch: &str) -> Vec<usize> {
+        self.gate_runs.iter().enumerate().filter(|(_, g)| g.branches.iter().any(|b| b == branch)).map(|(i, _)| i).collect()
+    }
 }
 
 fn now() -> u64 {
@@ -299,9 +407,56 @@ pub fn read_summary(text: &str) -> (String, Vec<CatLine>, String) {
 
 /// The turns and reviews in what a host sent: its `turns.sexp`, a mark,
 /// and the review lines of its `assignments.sexp`.
-pub fn read_host(text: &str) -> (Vec<Turn>, Vec<Review>) {
-    let (turns, reviews) = text.split_once(REVIEWS_MARK).unwrap_or((text, ""));
-    (turns.lines().filter_map(sexp::parse).filter_map(|v| turn_of(&v)).collect(), reviews.lines().filter_map(sexp::parse).filter_map(|v| review_of(&v)).collect())
+pub fn read_host(text: &str, host: &str) -> (Vec<Turn>, Vec<Review>, Vec<GateRun>) {
+    let (turns, rest) = text.split_once(REVIEWS_MARK).unwrap_or((text, ""));
+    let (reviews, gates) = rest.split_once(GATE_MARK).unwrap_or((rest, ""));
+    (
+        turns.lines().filter_map(sexp::parse).filter_map(|v| turn_of(&v)).collect(),
+        reviews.lines().filter_map(sexp::parse).filter_map(|v| review_of(&v)).collect(),
+        gates.lines().filter_map(sexp::parse).filter_map(|v| gate_run_of(&v, host)).collect(),
+    )
+}
+
+fn gate_run_of(v: &Value, host: &str) -> Option<GateRun> {
+    let l = v.list()?;
+    if v.head() != Some("gate-run") || l.len() < 3 {
+        return None;
+    }
+    let words = |name: &str| Value::field(l, name).map(|f| f[1..].iter().filter_map(Value::text).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+    let count = |i: usize| Value::field(l, "suites").and_then(|f| f.get(i)).and_then(Value::number).unwrap_or(0.0) as u64;
+    Some(GateRun {
+        when: l[1].text()?.to_owned(),
+        verdict: l[2].text()?.to_owned(),
+        branches: Value::field(l, "branches").map(|f| f[1..].iter().filter_map(Value::text).map(str::to_owned).collect()).unwrap_or_default(),
+        passed: count(1),
+        selected: count(2),
+        parity: words("parity"),
+        inventory: words("inventory"),
+        scrutiny: words("scrutiny"),
+        suites: Value::field(l, "suite-times").map(|f| f[1..].iter().filter_map(|s| Some((s.list()?.first()?.text()?.to_owned(), s.list()?.get(1)?.number()?))).collect()).unwrap_or_default(),
+        host: host.to_owned(),
+        read: 0,
+    })
+}
+
+/// `cats --models`'s rows: HOST CAT PRODUCT MODEL EFFORT SOURCE, under a
+/// line of those titles.
+pub fn read_models(text: &str) -> Vec<Model> {
+    text.lines()
+        .skip_while(|l| !l.split_whitespace().eq(["HOST", "CAT", "PRODUCT", "MODEL", "EFFORT", "SOURCE"]))
+        .skip(1)
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            (w.len() >= 5).then(|| Model {
+                host: w[0].into(),
+                cat: w[1].into(),
+                product: w[2].into(),
+                model: w[3].into(),
+                effort: w[4].into(),
+                source: w.get(5..).map(|s| s.join(" ")).unwrap_or_default(),
+            })
+        })
+        .collect()
 }
 
 /// origin's cats branches (`git ls-remote`'s lines, "SHA<tab>refs/heads/
@@ -336,15 +491,19 @@ pub fn assemble(summary: Result<String, String>, host_texts: Vec<(String, Result
         hosts: Vec::new(),
         turns: Vec::new(),
         reviews: Vec::new(),
+        gate_runs: Vec::new(),
+        models: Vec::new(),
     };
     let (mut cat, mut topic, mut day) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     let mut newest: BTreeMap<String, (String, String)> = BTreeMap::new();
     for (host, text) in host_texts {
         snap.hosts.push(host.clone());
         match text {
-            Err(why) => snap.unread.push((host, why)),
+            Err(why) => snap.unread.push((host.clone(), why)),
             Ok(text) => {
-                let (turns, reviews) = read_host(&text);
+                let (turns, reviews, gates) = read_host(&text, &host);
+                let had = snap.gate_runs.len();
+                snap.gate_runs.extend(gates.into_iter().enumerate().map(|(i, g)| GateRun { read: had + i, ..g }));
                 for t in &turns {
                     snap.total.add(t);
                     cat.entry(t.cat.clone()).or_insert_with(Usage::default).add(t);
@@ -363,6 +522,7 @@ pub fn assemble(summary: Result<String, String>, host_texts: Vec<(String, Result
     }
     snap.turns.sort_by(|a, b| b.ended.cmp(&a.ended));
     snap.reviews.sort_by(|a, b| b.when.cmp(&a.when));
+    snap.gate_runs.sort_by(|a, b| b.when.cmp(&a.when));
     (snap.by_cat, snap.by_topic, snap.by_day) = (sorted(cat, false), sorted(topic, false), sorted(day, true));
     match refs {
         Ok((refs, times)) => {
@@ -389,7 +549,7 @@ pub fn assemble(summary: Result<String, String>, host_texts: Vec<(String, Result
 pub fn fetch() -> Snapshot {
     let repo = repo();
     let summary = run(&format!("{repo}/bin/cats"), &["--summary", "--no-color"]);
-    let ask = format!("cat {LEDGERS}/turns.sexp; echo '{REVIEWS_MARK}'; grep -a '^(reviewed' {LEDGERS}/assignments.sexp; true");
+    let ask = format!("cat {LEDGERS}/turns.sexp; echo '{REVIEWS_MARK}'; grep -a '^(reviewed' {LEDGERS}/assignments.sexp; echo '{GATE_MARK}'; grep -a '^(gate-run' {LEDGERS}/assignments.sexp; true");
     let texts = hosts()
         .into_iter()
         .map(|host| {
@@ -403,7 +563,12 @@ pub fn fetch() -> Snapshot {
         let times = run_with("git", &["-C", &repo, "log", "--no-walk=unsorted", "--ignore-missing", "--format=%H|%ct", "--stdin"], &shas).unwrap_or_default();
         (refs, times)
     });
-    assemble(summary, texts, refs, now())
+    let mut snap = assemble(summary, texts, refs, now());
+    match run(&format!("{repo}/bin/cats"), &["--models", "--no-color"]) {
+        Ok(text) => snap.models = read_models(&text),
+        Err(why) => snap.unread.push(("cats --models".into(), why)),
+    }
+    snap
 }
 
 /// What git says of this computer's checkout of Cyberspace, asked with
@@ -492,6 +657,19 @@ pub fn dump(s: &Snapshot) -> String {
     for (cat, [approved, other, none]) in per {
         out.push_str(&format!("branches {cat}: {} (approved={approved} other-verdict={other} unreviewed={none})\n", approved + other + none));
     }
+    out.push_str(&format!("gate runs={} naming branches={}\n", s.gate_runs.len(), s.gate_runs.iter().filter(|g| !g.branches.is_empty()).count()));
+    let mut gated: BTreeMap<&str, u64> = BTreeMap::new();
+    for b in &s.branches {
+        if s.gate_of(&b.name).is_some_and(|g| g.verdict == "green") {
+            *gated.entry(&b.cat).or_default() += 1;
+        }
+    }
+    for (cat, n) in gated {
+        out.push_str(&format!("branches {cat} whose latest gate run is green: {n}\n"));
+    }
+    for m in &s.models {
+        out.push_str(&format!("model {} {}: {}\n", m.host, m.cat, s.model_of(&m.cat, &m.host)));
+    }
     for (host, why) in &s.unread {
         out.push_str(&format!("unread {host}: {why}\n"));
     }
@@ -533,6 +711,29 @@ mod tests {
         assert_eq!(s.branches[0].tip, 100);
         assert_eq!((s.branches[0].name.as_str(), s.branches[0].review.as_deref()), ("cats/naga/defects1", Some("approve")));
         assert_eq!((s.branches[1].cat.as_str(), s.branches[1].review.as_deref()), ("tava", None));
+    }
+
+    #[test]
+    fn a_gate_run_says_what_it_ran_and_a_cat_its_model() {
+        let host = "(turn nandi 5 end_turn 1 \"t\")\n@@olo-cats-reviews\n@@olo-cats-gate-runs\n(gate-run \"2026-12-03T05:05Z\" green (branches \"cats/garuda/a\" \"cats/tava/b\") (suites 38 39) (parity) (inventory 7 0) (scrutiny 0 0) (suite-times (\"tests/test-a.ss\" 18) (\"tests/test-b.ss\" 2) (\"tests/test-c.sh\" 40)))\n(gate-run \"2026-12-04T05:05Z\" red (branches) (suites 1 2))\n";
+        let mut s = assemble(Err("none".into()), vec![("fluffy".into(), Ok(host.into()))], Err("no origin".into()), 0);
+        assert_eq!(s.gate_runs.len(), 2);
+        // Newest first; the older one named two branches.
+        assert_eq!((s.gate_runs[0].verdict.as_str(), s.gate_runs[0].kinds().as_str()), ("red", "none timed"));
+        let g = &s.gate_runs[1];
+        assert_eq!((g.passed, g.selected, g.inventory.as_str(), g.host.as_str()), (38, 39, "7 0", "fluffy"));
+        assert_eq!((g.kinds().as_str(), g.seconds(), g.result().as_str()), ("2 Scheme, 1 shell", 60.0, "38 of 39 passed, green"));
+        assert_eq!(s.gate_runs_of("cats/tava/b"), vec![1]);
+        assert!(s.gate_runs_of("cats/tava/other").is_empty());
+        s.models = read_models(
+            "Configured defaults (requested; installation not verified)\n  HOST    CAT      PRODUCT  MODEL            EFFORT   SOURCE\n  fluffy  tava     codex    gpt-6.2-sol      high     roster:requested,not-verified\n  om      tava     codex    gpt-6.2-sol      high     roster\n  om      naga     grok     unknown          unknown  configured-defaults:no-supported-reader\n  fluffy  nandi    hermes   a   high   x\n  om  nandi    hermes   b   high   x\n",
+        );
+        assert_eq!(s.models.len(), 5);
+        assert_eq!(s.model_of("tava", ""), "gpt-6.2-sol (high)");
+        assert_eq!(s.model_of("naga", "om"), "unknown");
+        assert_eq!(s.model_of("nandi", ""), "a (high), b (high)");
+        assert_eq!(s.model_of("nandi", "om"), "b (high)");
+        assert_eq!(s.model_of("mithuna", ""), "unknown");
     }
 
     #[test]

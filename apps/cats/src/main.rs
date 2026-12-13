@@ -144,11 +144,12 @@ impl Cats {
         let columns = vec![
             Column::new("Cat", 90.0).no_sort(),
             Column::new("Agent", 80.0).no_sort(),
+            Column::new("Model set", 180.0).no_sort(),
             Column::new("State", 90.0).no_sort(),
-            Column::new("Approved, not landed", 150.0).no_sort().right(),
+            Column::new("Approved, not landed", 145.0).no_sort().right(),
             Column::new("Changes asked", 110.0).no_sort().right(),
             Column::new("Unreviewed", 90.0).no_sort().right(),
-            Column::new("Awaiting the gate", 130.0).no_sort().right(),
+            Column::new("Awaiting the gate", 120.0).no_sort().right(),
         ];
         let rows = snap.clone();
         let figure = |n: Option<u64>| n.map_or_else(|| "?".to_owned(), |n| n.to_string());
@@ -157,11 +158,12 @@ impl Cats {
             match cell.column {
                 0 => cell.text(g, c.name.clone()),
                 1 => cell.text(g, c.product.clone()),
-                2 => cell.text(g, c.state.clone()),
-                3 => cell.text(g, figure(c.approved)),
-                4 => cell.text(g, figure(c.changes)),
-                5 => cell.text(g, figure(c.unreviewed)),
-                6 => cell.text(g, figure(c.awaiting)),
+                2 => cell.text(g, rows.model_of(&c.name.to_lowercase(), "")),
+                3 => cell.text(g, c.state.clone()),
+                4 => cell.text(g, figure(c.approved)),
+                5 => cell.text(g, figure(c.changes)),
+                6 => cell.text(g, figure(c.unreviewed)),
+                7 => cell.text(g, figure(c.awaiting)),
                 _ => {}
             }
         })
@@ -183,7 +185,14 @@ impl Cats {
 
     fn gate(&self, cx: &mut Cx<Self>) -> Element {
         let Some(snap) = self.snap.clone() else { return div().into_element() };
-        let columns = vec![Column::new("Cat", 80.0).no_sort(), Column::new("Branch", 420.0).no_sort(), Column::new("Review", 130.0).no_sort(), Column::new("Tip", 90.0).no_sort().right()];
+        let columns = vec![
+            Column::new("Cat", 80.0).no_sort(),
+            Column::new("Branch", 290.0).no_sort(),
+            Column::new("Model set", 180.0).no_sort(),
+            Column::new("Review", 110.0).no_sort(),
+            Column::new("Gate: suites passed", 190.0).no_sort(),
+            Column::new("Tip", 80.0).no_sort().right(),
+        ];
         let rows = snap.clone();
         let now = snap.at;
         let list = ColumnListView::new(cx, "cats-gate", &self.lists[4], columns, snap.branches.len(), move |_: &Cats, cell, g| {
@@ -191,7 +200,8 @@ impl Cats {
             match cell.column {
                 0 => cell.text(g, data::proper(&b.cat)),
                 1 => cell.text(g, b.name.strip_prefix(&format!("cats/{}/", b.cat)).unwrap_or(&b.name).to_owned()),
-                2 => cell.text(
+                2 => cell.text(g, rows.model_of(&b.cat, "")),
+                3 => cell.text(
                     g,
                     match b.review.as_deref() {
                         Some("approve") => "approved".to_owned(),
@@ -200,7 +210,8 @@ impl Cats {
                         None => "unreviewed".to_owned(),
                     },
                 ),
-                3 => cell.text(g, data::age(now, b.tip)),
+                4 => cell.text(g, rows.gate_of(&b.name).map_or_else(|| "not run".to_owned(), |run| format!("{} of {}, {} ({})", run.passed, run.selected, run.verdict, run.kinds()))),
+                5 => cell.text(g, data::age(now, b.tip)),
                 _ => {}
             }
         })
@@ -396,6 +407,8 @@ fn main() {
             "branch" => Target::Branch(word(2)),
             "commit" => Target::Commit(word(2), word(3)),
             "patch" => Target::Patch(word(2), word(3), word(4)),
+            "suite" => Target::Suite(word(2)),
+            "gate" => Target::GateRun(word(2).parse().unwrap_or(0)),
             _ => Target::All,
         };
         let snap = Arc::new(data::fetch());
@@ -408,7 +421,7 @@ fn main() {
         return;
     }
     olo_kit::run(APP_ID, |app| {
-        let window = olo_kit::open_window(WindowOptions::new("Cats", 940.0, 560.0).min_size(640.0, 360.0), move |cx| Cats::new(tab, cx));
+        let window = olo_kit::open_window(WindowOptions::new("Cats", 1040.0, 580.0).min_size(640.0, 360.0), move |cx| Cats::new(tab, cx));
         instance::listen(APP_ID, olo_kit::proxy());
         olo_kit::message_handler(app, move |message, _| {
             if message.is::<Launch>() {

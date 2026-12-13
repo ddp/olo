@@ -49936,6 +49936,22 @@ day DAY | branch NAME | commit SHA BRANCH | patch SHA BRANCH FILE | all`
 opens one directly. The Summary tab is text, not rows, and opens
 nothing.
 
+The Board and the Gate tab say which model each cat is set to use
+("Model set"), and the Gate tab what the gate ran on each branch: the
+suites that passed of those it selected, its verdict, and the suites by
+kind (Scheme, shell, by the file's ending). The model is `cats
+--models`' configured default for the cat, on the host that ran the
+branch's newest turn where a turn names it: the ledgers do not record
+the model a turn used, so a cat whose model was changed since shows the
+new one, and a cat cats cannot read a model for says unknown. The gate's
+figures are the `gate-run` records of each host's `assignments.sexp`,
+and a branch's is the one cats goes by (`latest-gate`: the last that
+names it as the ledgers are read, host after host); most runs name no
+branch, having gated main alone. A gate run opens to its suites,
+slowest first, and its branches; a suite to every run that timed it.
+`olo-cats --open gate N` opens the Nth newest run and `--open suite
+PATH` a suite.
+
 `olo-cats --dump` prints what the window would show. Checked on
 2026-12-13 against `cats`: turns and measured turns per cat equal `cats
 efficiency`'s, and the Gate's per-cat counts (approved, changes asked,
